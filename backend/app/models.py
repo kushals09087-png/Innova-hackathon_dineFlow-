@@ -1,0 +1,289 @@
+from datetime import datetime, timezone
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, TypeDecorator, UniqueConstraint, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from .database import Base
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class UTCDateTime(TypeDecorator):
+    """Stores timezone-aware UTC timestamps and normalizes naive values read from SQLite."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value: datetime | None, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+class Restaurant(Base):
+    __tablename__ = "restaurants"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    logo_url: Mapped[str | None] = mapped_column(String(500))
+    tagline: Mapped[str | None] = mapped_column(String(240))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    tables: Mapped[list["DiningTable"]] = relationship(back_populates="restaurant", cascade="all, delete-orphan")
+    categories: Mapped[list["MenuCategory"]] = relationship(back_populates="restaurant", cascade="all, delete-orphan")
+    items: Mapped[list["MenuItem"]] = relationship(back_populates="restaurant", cascade="all, delete-orphan")
+
+
+class DiningTable(Base):
+    __tablename__ = "dining_tables"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "table_number", name="uq_restaurant_table_number"),
+        CheckConstraint("capacity >= 1 AND capacity <= 30", name="ck_table_capacity"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    table_number: Mapped[str] = mapped_column(String(24), nullable=False)
+    capacity: Mapped[int] = mapped_column(Integer, default=4)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    restaurant: Mapped[Restaurant] = relationship(back_populates="tables")
+
+
+class StaffUser(Base):
+    __tablename__ = "staff_users"
+    __table_args__ = (
+        CheckConstraint("role IN ('MANAGER', 'WAITER', 'KITCHEN')", name="ck_staff_role"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False)  # MANAGER / WAITER / KITCHEN
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_on_duty: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    __table_args__ = (
+        CheckConstraint("email IS NOT NULL OR phone IS NOT NULL", name="ck_customer_contact_required"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
+    phone: Mapped[str | None] = mapped_column(String(32), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class OtpChallenge(Base):
+    __tablename__ = "otp_challenges"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    identifier: Mapped[str] = mapped_column(String(255), index=True)
+    channel: Mapped[str] = mapped_column(String(12))
+    customer_name: Mapped[str] = mapped_column(String(120))
+    code_hash: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class MenuCategory(Base):
+    __tablename__ = "menu_categories"
+    __table_args__ = (
+        CheckConstraint("food_type IN ('VEG', 'NON_VEG', 'BOTH')", name="ck_category_food_type"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    food_type: Mapped[str] = mapped_column(String(10), default="BOTH")  # VEG / NON_VEG / BOTH
+    display_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    restaurant: Mapped[Restaurant] = relationship(back_populates="categories")
+    items: Mapped[list["MenuItem"]] = relationship(back_populates="category")
+
+
+class MenuItem(Base):
+    __tablename__ = "menu_items"
+    __table_args__ = (
+        CheckConstraint("price_paise >= 0", name="ck_menu_price_nonnegative"),
+        CheckConstraint("spice_level >= 0 AND spice_level <= 5", name="ck_menu_spice_level"),
+        CheckConstraint("food_type IN ('VEG', 'NON_VEG')", name="ck_menu_food_type"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("menu_categories.id", ondelete="RESTRICT"), index=True)
+    name: Mapped[str] = mapped_column(String(140), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    chef_description: Mapped[str] = mapped_column(Text, default="")
+    food_type: Mapped[str] = mapped_column(String(10), nullable=False)  # VEG / NON_VEG
+    price_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    spice_level: Mapped[int] = mapped_column(Integer, default=1)
+    ingredients: Mapped[str] = mapped_column(Text, default="[]")  # JSON-encoded array
+    allergens: Mapped[str] = mapped_column(Text, default="[]")
+    image_url: Mapped[str | None] = mapped_column(String(500))
+    average_rating: Mapped[int] = mapped_column(Integer, default=0)  # hundredths: 450 = 4.50
+    review_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_available: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    restaurant: Mapped[Restaurant] = relationship(back_populates="items")
+    category: Mapped[MenuCategory] = relationship(back_populates="items")
+
+
+class DiningSession(Base):
+    __tablename__ = "dining_sessions"
+    __table_args__ = (
+        CheckConstraint("status IN ('OPEN', 'CLOSED')", name="ck_dining_session_status"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    table_id: Mapped[int] = mapped_column(ForeignKey("dining_tables.id", ondelete="RESTRICT"), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="OPEN", index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    participants: Mapped[list["SessionParticipant"]] = relationship(back_populates="session", cascade="all, delete-orphan")
+
+
+class SessionParticipant(Base):
+    __tablename__ = "session_participants"
+    __table_args__ = (UniqueConstraint("session_id", "customer_id", name="uq_session_customer"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("dining_sessions.id", ondelete="CASCADE"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
+    joined_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    session: Mapped[DiningSession] = relationship(back_populates="participants")
+
+
+class CustomerOrder(Base):
+    __tablename__ = "customer_orders"
+    __table_args__ = (
+        CheckConstraint("total_paise >= 0", name="ck_order_total_nonnegative"),
+        CheckConstraint("status IN ('PLACED', 'PREPARING', 'READY', 'SERVED', 'CANCELLED')", name="ck_order_status"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    table_id: Mapped[int] = mapped_column(ForeignKey("dining_tables.id", ondelete="RESTRICT"), index=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("dining_sessions.id", ondelete="RESTRICT"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="RESTRICT"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="PLACED", index=True)
+    total_paise: Mapped[int] = mapped_column(Integer, default=0)
+    customer_note: Mapped[str] = mapped_column(Text, default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+    items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    __table_args__ = (
+        CheckConstraint("quantity >= 1 AND quantity <= 20", name="ck_order_item_quantity"),
+        CheckConstraint("unit_price_paise >= 0 AND line_total_paise >= 0", name="ck_order_item_prices"),
+        CheckConstraint("line_total_paise = unit_price_paise * quantity", name="ck_order_item_line_total"),
+        CheckConstraint("food_type IN ('VEG', 'NON_VEG')", name="ck_order_item_food_type"),
+        CheckConstraint("status IN ('PLACED', 'PREPARING', 'READY', 'CANCELLED')", name="ck_order_item_status"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("customer_orders.id", ondelete="CASCADE"), index=True)
+    menu_item_id: Mapped[int] = mapped_column(ForeignKey("menu_items.id", ondelete="RESTRICT"), index=True)
+    item_name_snapshot: Mapped[str] = mapped_column(String(140), nullable=False)
+    food_type: Mapped[str] = mapped_column(String(10), nullable=False)
+    unit_price_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String(500), default="")
+    status: Mapped[str] = mapped_column(String(20), default="PLACED", index=True)
+    order: Mapped[CustomerOrder] = relationship(back_populates="items")
+
+
+class ServiceRequest(Base):
+    __tablename__ = "service_requests"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'ACCEPTED', 'COMPLETED', 'CANCELLED')", name="ck_service_request_status"),
+        CheckConstraint("request_type IN ('CALL_WAITER', 'WATER', 'CUTLERY', 'BILL', 'OTHER')", name="ck_service_request_type"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    table_id: Mapped[int] = mapped_column(ForeignKey("dining_tables.id", ondelete="RESTRICT"), index=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("dining_sessions.id", ondelete="RESTRICT"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="RESTRICT"), index=True)
+    request_type: Mapped[str] = mapped_column(String(30), default="CALL_WAITER")
+    note: Mapped[str] = mapped_column(String(500), default="")
+    status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
+    assigned_waiter_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id", ondelete="SET NULL"), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class RestaurantTaxConfig(Base):
+    __tablename__ = "restaurant_tax_configs"
+    __table_args__ = (
+        CheckConstraint("cgst_rate_bps >= 0 AND cgst_rate_bps <= 2800", name="ck_tax_cgst_range"),
+        CheckConstraint("sgst_rate_bps >= 0 AND sgst_rate_bps <= 2800", name="ck_tax_sgst_range"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), unique=True, index=True)
+    cgst_rate_bps: Mapped[int] = mapped_column(Integer, default=250, nullable=False)
+    sgst_rate_bps: Mapped[int] = mapped_column(Integer, default=250, nullable=False)
+    tax_label: Mapped[str] = mapped_column(String(80), default="Demo GST configuration", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+
+
+class FoodReview(Base):
+    __tablename__ = "food_reviews"
+    __table_args__ = (
+        CheckConstraint("rating >= 1 AND rating <= 5", name="ck_food_review_rating"),
+        CheckConstraint("spice_feedback IS NULL OR (spice_feedback >= 1 AND spice_feedback <= 5)", name="ck_food_review_spice"),
+        UniqueConstraint("order_item_id", name="uq_food_review_order_item"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
+    menu_item_id: Mapped[int] = mapped_column(ForeignKey("menu_items.id", ondelete="CASCADE"), index=True)
+    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    order_item_id: Mapped[int | None] = mapped_column(ForeignKey("order_items.id", ondelete="SET NULL"), nullable=True)
+    reviewer_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    spice_feedback: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    comment: Mapped[str] = mapped_column(String(1200), default="", nullable=False)
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_visible: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+Index("uq_one_open_session_per_table", DiningSession.restaurant_id, DiningSession.table_id, unique=True, postgresql_where=text("status = 'OPEN'"), sqlite_where=text("status = 'OPEN'"))
+Index("ix_orders_restaurant_created", CustomerOrder.restaurant_id, CustomerOrder.created_at)
+Index(
+    "uq_order_customer_idempotency",
+    CustomerOrder.customer_id,
+    CustomerOrder.idempotency_key,
+    unique=True,
+    postgresql_where=text("idempotency_key IS NOT NULL"),
+    sqlite_where=text("idempotency_key IS NOT NULL"),
+)
+Index("ix_requests_restaurant_status", ServiceRequest.restaurant_id, ServiceRequest.status)
+Index(
+    "uq_open_service_request",
+    ServiceRequest.session_id,
+    ServiceRequest.customer_id,
+    ServiceRequest.request_type,
+    unique=True,
+    postgresql_where=text("status IN ('PENDING', 'ACCEPTED')"),
+    sqlite_where=text("status IN ('PENDING', 'ACCEPTED')"),
+)
+
+Index("ix_staff_waiter_duty", StaffUser.restaurant_id, StaffUser.role, StaffUser.is_on_duty, StaffUser.is_active)
+Index("ix_orders_restaurant_status_created", CustomerOrder.restaurant_id, CustomerOrder.status, CustomerOrder.created_at)
+Index("ix_order_items_order_status", OrderItem.order_id, OrderItem.status)
+Index("ix_service_requests_restaurant_status_created", ServiceRequest.restaurant_id, ServiceRequest.status, ServiceRequest.created_at)
