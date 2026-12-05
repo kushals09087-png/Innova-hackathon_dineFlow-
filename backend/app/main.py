@@ -10,13 +10,16 @@ from .config import settings
 from .database import Base, SessionLocal, engine
 from .models import StaffUser
 from .realtime import staff_hub, ws_tickets
-from .routers import auth, customer, manager, public, staff
+from .routers import auth, billing, customer, manager, public, staff
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if settings.auto_create_schema:
+        from .db_upgrade import ensure_additive_columns
+
         Base.metadata.create_all(bind=engine)
+        ensure_additive_columns(engine)
     if settings.seed_demo_data and settings.env_name == "development":
         from .seed import seed_demo
         db = SessionLocal()
@@ -61,7 +64,9 @@ async def security_headers(request, call_next):
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if path not in {"/docs", "/redoc", "/openapi.json"}:
         response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-    if path.startswith(("/api/auth", "/api/customer", "/api/staff", "/api/manager")):
+    if path.startswith("/api/public/media/"):
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+    if path.startswith(("/api/auth", "/api/customer", "/api/staff", "/api/manager", "/api/billing")):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -70,6 +75,7 @@ app.include_router(auth.router, prefix="/api")
 app.include_router(public.router, prefix="/api")
 app.include_router(customer.router, prefix="/api")
 app.include_router(staff.router, prefix="/api")
+app.include_router(billing.router, prefix="/api")
 app.include_router(manager.router, prefix="/api")
 
 

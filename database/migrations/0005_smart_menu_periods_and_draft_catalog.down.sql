@@ -1,0 +1,15 @@
+BEGIN;
+DROP INDEX IF EXISTS ix_menu_items_restaurant_status_archived;
+DROP INDEX IF EXISTS ix_menu_items_is_archived;
+DROP INDEX IF EXISTS ix_menu_items_availability_status;
+ALTER TABLE menu_items DROP CONSTRAINT IF EXISTS ck_menu_availability_status;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS is_all_day;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS meal_periods;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS ingredients_verified;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS dietary_verified;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS is_archived;
+ALTER TABLE menu_items DROP COLUMN IF EXISTS availability_status;
+DROP TABLE IF EXISTS meal_period_configs;
+ALTER TABLE restaurants DROP COLUMN IF EXISTS timezone;
+COMMIT;

@@ -40,7 +40,11 @@ This repository is a hackathon/startup prototype. It includes baseline secure-de
 - A customer can order and view service-request status only for a dining session in which their account is a participant.
 - Staff tokens are checked against the live staff account record and role/restaurant assignment.
 - A waiter must be active and on duty at the database update point to claim a service request.
-- Kitchen role users can only access the kitchen order endpoints and must select a VEG or NON_VEG section.
+- Kitchen role users can only access kitchen endpoints, filter orders/dishes strictly by `VEG` or `NON_VEG`, and submit stock/removal alerts (`REQUEST_REMOVAL` never permanently removes a dish without Manager/Cashier approval).
+- Cashier role users share menu-item editing, pricing, availability, archival/restoration, kitchen-alert review, and Cashier Billing / Invoice Management (`invoices`, `invoice_items`, `invoice_splits`) permissions, while receiving `403 Forbidden` on Manager-only endpoints (restaurant name/profile editing, staff account management, waiter duty changes, dining-period schedule/timezone changes, table/session management, GST tax rate updates, financial reports, and reviews admin).
+- Finalized invoices snapshot line prices, restaurant display names, discounts, charges, and CGST/SGST rates immutably so future menu or GST edits cannot alter historical bills. Split allocations enforce exact integer-paise equality against invoice totals.
+- Immutable `menu_audit_logs` track actor identity, role, action, and timestamp for menu creates, price changes, availability updates, deletions/restorations, photo uploads, and kitchen alert reviews.
+- Note on testing mode UI: `StaffLogin` temporarily includes a password-visibility eye toggle and visible demo credentials card (`Dineflow@123`) during local testing; remove the visible demo credentials card and rotate demo accounts before tightening security for production.
 - The client never sets authoritative prices or taxes.
 
 ## Production configuration guardrails

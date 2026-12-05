@@ -6,17 +6,32 @@ const AUTH_TOKEN_KEY = 'dineflow_token'
 const AUTH_USER_KEY = 'dineflow_user'
 const CUSTOMER_STATE_PREFIX = 'dineflow_customer_state:'
 
+export type CartLineSnapshot = {
+  key: string
+  menuItemId: number
+  variantId: number | null
+  variantLabel: string
+  unitPricePaise: number | null
+  quantity: number
+}
+
 export type CustomerSessionSnapshot = {
   customerName: string
   tableNumber: string
   session: DiningSession
   foodType: 'VEG' | 'NON_VEG'
+  focusView?: 'VEG' | 'NON_VEG' | 'BEVERAGES' | 'DESSERTS'
   phase: 'categories' | 'menu'
-  cart: Record<number, number>
+  cart: Record<string, number>
+  cartVariants?: Record<string, { itemId: number; variantId: number | null; variantLabel: string; unitPricePaise: number | null }>
   itemCatalog: Record<number, MenuItem>
   waiterRequestId: number | null
   waiterRequestSent: boolean
   waiterStatus: string
+}
+
+export function cartKey(menuItemId: number, variantId: number | null = null): string {
+  return `${menuItemId}:${variantId ?? 0}`
 }
 
 export function getToken(): string {
@@ -96,7 +111,9 @@ function formatApiError(payload: { detail?: unknown; message?: unknown }, status
 
 export async function api<T>(path: string, options: RequestInit = {}, authenticated = false): Promise<T> {
   const headers = new Headers(options.headers || {})
-  if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
   if (authenticated) {
     const token = getToken()
     if (!token) throw new Error('Your session has expired. Please sign in again.')
@@ -117,6 +134,22 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
   return payload as T
 }
 
+export async function uploadFormData<T>(path: string, formData: FormData): Promise<T> {
+  return api<T>(path, { method: 'POST', body: formData }, true)
+}
+
+export function resolveMediaUrl(imageUrl?: string | null): string | null {
+  if (!imageUrl) return null
+  if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
+    return imageUrl
+  }
+  if (imageUrl.startsWith('/api/')) {
+    const resolved = new URL(API_BASE, window.location.origin)
+    return `${resolved.origin}${imageUrl}`
+  }
+  return imageUrl
+}
+
 /** Fetch a short-lived, single-use ticket; never place the reusable JWT in a WebSocket URL. */
 export async function getStaffWebSocketUrl(restaurantId: number): Promise<string> {
   const result = await api<{ ticket: string }>('/auth/staff/ws-ticket', { method: 'POST' }, true)
@@ -131,4 +164,55 @@ export async function getStaffWebSocketUrl(restaurantId: number): Promise<string
   return `${base}/ws/staff/${restaurantId}?ticket=${encodeURIComponent(result.ticket)}`
 }
 
-export const money = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+export const money = (paise: number | null | undefined) => {
+  if (paise === null || paise === undefined) return 'Price to be confirmed'
+  return `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+/** Divide an integer paise total equally, assigning remainder paise to the final share. */
+export function distributeEqualPaise(totalPaise: number, count: number): number[] {
+  const safeCount = Math.max(1, Math.floor(count))
+  const safeTotal = Math.max(0, Math.round(totalPaise))
+  const base = Math.floor(safeTotal / safeCount)
+  const remainder = safeTotal % safeCount
+  const shares = Array.from({ length: safeCount }, () => base)
+  shares[shares.length - 1] += remainder
+  return shares
+}
+
+/** Distribute a target total proportionally by weights, assigning remainder paise to the final share. */
+export function distributeByWeightsPaise(totalPaise: number, weights: number[]): number[] {
+  const safeTotal = Math.max(0, Math.round(totalPaise))
+  if (weights.length === 0) return []
+  const sumWeights = weights.reduce((acc, w) => acc + Math.max(0, w), 0)
+  if (sumWeights <= 0) return distributeEqualPaise(safeTotal, weights.length)
+  const rawShares = weights.map(w => Math.floor((safeTotal * Math.max(0, w)) / sumWeights))
+  const diff = safeTotal - rawShares.reduce((acc, s) => acc + s, 0)
+  rawShares[rawShares.length - 1] += diff
+  return rawShares
+}
+
+/** Calculate GST & total paise matching backend `money.compute_tax_breakdown`. */
+export function computeTaxBreakdownPaise(
+  subtotalPaise: number,
+  discountPaise: number,
+  chargePaise: number,
+  cgstBps: number,
+  sgstBps: number,
+  taxInclusive: boolean,
+): { taxablePaise: number; cgstPaise: number; sgstPaise: number; totalPaise: number } {
+  const net = Math.max(0, Math.round(subtotalPaise) - Math.round(discountPaise) + Math.round(chargePaise))
+  const totalBps = Math.max(0, cgstBps) + Math.max(0, sgstBps)
+  if (taxInclusive) {
+    if (totalBps > 0 && net > 0) {
+      const totalTax = Math.floor((net * totalBps + Math.floor((10000 + totalBps) / 2)) / (10000 + totalBps))
+      const cgstPaise = Math.floor((totalTax * cgstBps + Math.floor(totalBps / 2)) / totalBps)
+      const sgstPaise = totalTax - cgstPaise
+      return { taxablePaise: net - totalTax, cgstPaise, sgstPaise, totalPaise: net }
+    }
+    return { taxablePaise: net, cgstPaise: 0, sgstPaise: 0, totalPaise: net }
+  }
+  const cgstPaise = Math.floor((net * cgstBps + 5000) / 10000)
+  const sgstPaise = Math.floor((net * sgstBps + 5000) / 10000)
+  return { taxablePaise: net, cgstPaise, sgstPaise, totalPaise: net + cgstPaise + sgstPaise }
+}

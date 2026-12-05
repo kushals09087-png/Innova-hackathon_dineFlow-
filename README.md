@@ -1,20 +1,21 @@
-# DineFlow v0.3 — Full-stack restaurant and campus dining prototype
+# DineFlow — Smart Digital Restaurant & Campus Dining Platform
 
-DineFlow is a responsive QR-based dining website and restaurant operations platform. The **complete frontend and backend live in this single `DineFlow_Full_Project` folder**. The one restaurant QR opens the customer site; customers enter their table number after scanning.
+DineFlow is a responsive QR-based digital restaurant ordering, kitchen display, and billing operations platform. The **complete frontend and backend live in this single `DineFlow_Full_Project` folder**. Each restaurant uses one common table QR code pointing to its customer URL; guests enter their table number manually after OTP login.
 
 ## Included experiences
 
-- **Customer website:** restaurant branding, table entry, name + phone/email OTP flow, VEG/NON-VEG discovery, food details, cart, order placement, waiter calls, bill preview, equal group split and dish reviews.
-- **Manager workspace:** restaurant overview, waiter duty visibility, tables, menu overview and restaurant CGST/SGST demo configuration.
-- **Waiter workspace:** on-duty/off-duty state, table service requests, request claiming/completion and open-order visibility.
-- **Kitchen display:** separate VEG and NON-VEG queues with item-level Preparing/Ready updates.
-- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, role- and restaurant-scoped endpoints, OTP authentication, order idempotency, waiter dispatch, bill preview and verified-review endpoints.
+- **Customer website:** Midnight Navy & Champagne Gold logo splash on fresh entry (`/`), OTP login (`name` + email/phone), manual table entry (`01`–`08`), smart timezone-aware menu periods (**Breakfast 07:00–11:00**, **Lunch 12:00–16:00**, **Evening Snacks 16:00–19:00**, **Dinner 19:30–23:00**) with transition-window messaging (`11:00–12:00`, `19:00–19:30`) and **All-Day Beverages & Desserts**, dietary/category switching (`Vegetarian`, `Non-Vegetarian`, `Beverages`, `Desserts`), structured variant selection (`Tandoori Chicken Half ₹320 / Full ₹580`, `Soft Drinks (300 ml) ₹45 / Mineral Water (1 L) ₹25`, etc.), Chef's Signature spotlight on **Paneer Tikka**, `"Ahh! Good selection! 😋"` interaction feedback, source-menu allergy note, live order tracking, persistent red **CALL WAITER**, 3-mode digital bill split (Equal, Item-based, Custom), and verified dish reviews.
+- **Manager workspace:** Restaurant Profile & Branding (hotel/restaurant display name & unavailable-dish visibility preference with audit log), Food & Alerts studio (88-item catalog + variants editor + 4-period customer previews + approval of Kitchen permanent removal requests + image uploads), Schedules & GST settings (periods, timezone, CGST/SGST basis points, inclusive/exclusive toggle), Team & Tables, Reports & Reviews.
+- **Cashier workspace:** Counter **Billing** desk (order search by table/order `#`, itemized digital invoices, discounts, charges, GST snapshot, Equal/Item/Custom deterministic split rounding, printable/downloadable receipts, payment status & history) plus shared **Food Management** (add/edit/reprice/archive/restore items & variants, kitchen alert reviews), while blocked (`403`) on Manager-only profile, staff, schedule, GST, report, review, and table admin routes.
+- **Waiter workspace:** On-duty/off-duty control, atomic first-waiter-wins claim for Call Waiter requests, open floor orders, and completed request history.
+- **Kitchen display (`/staff/login` -> `KITCHEN`):** Separate **VEG ORDERS** and **NON-VEG ORDERS** queues splitting parent orders cleanly across dietary lanes, 5-stage item workflow (`NEW` -> `ACCEPTED` -> `PREPARING` -> `READY` -> `COMPLETED`), one-tap **MARK ITEM UNAVAILABLE**, and **REQUEST MENU REMOVAL** alerts persisted + pushed live to Manager and Cashier.
+- **Backend:** FastAPI, SQLAlchemy 2, PostgreSQL 16 (with SQLite local test/dev support), role- and restaurant-isolated endpoints, integer-paise tax/split math, and idempotent 88-dish CLI importer.
 
 ## DineFlow visual identity
 
 The customer and staff interfaces use the selected **Midnight Navy (`#17243B`), Champagne Gold (`#D4B779`), Pearl Ivory (`#F7F3EB`), Charcoal (`#292D35`) and Muted Plum (`#765A69`)** palette. VEG and NON-VEG cards retain separate subtle category accents. The VEG tagline is **“Fresh Choices, Full of Flavour.”** The NON-VEG tagline is **“Bold Flavours, Unforgettable Taste.”** Selecting a dish shows **“Ahh! Good selection 😋”**. The category cards have floating food accents, hover lift, press feedback and reduced-motion support. The red **CALL WAITER** button has a restrained pulse animation.
 
-The logo is currently a replaceable placeholder at `frontend/public/dineflow-logo.svg`. Replace that file with your final logo (keep the same filename or update the `BrandMark` component). Food photographs are loaded from each menu item's `image_url`; seeded menu rows currently use the visual fallback until you add real restaurant food photos.
+The custom DineFlow logo system (`dineflow-logo-icon.png`, `dineflow-banner-light.png`, `dineflow-logo-dark.png`, and `dineflow-submark.png`, tagline **`Scan • Explore • Order`**) lives in `frontend/public/`. Real restaurant photographs for the 13 seeded draft dishes are stored locally under `frontend/public/food/*.jpg`, and additional dish photos can be uploaded per dish through the Manager/Cashier Food Management studio.
 
 ---
 
@@ -106,6 +107,7 @@ All local demo accounts use the password `Dineflow@123`.
 | Workspace | Email |
 |---|---|
 | Manager | `manager@dineflow.local` |
+| Cashier | `cashier@dineflow.local` |
 | Waiter | `waiter@dineflow.local` |
 | Kitchen | `kitchen@dineflow.local` |
 
@@ -151,41 +153,43 @@ VITE_API_BASE_URL=http://localhost:8000/api
 
 ## 4. Main customer flow
 
-1. Customer scans the restaurant's single QR code and opens `/r/demo-cafe`.
-2. Customer enters the table number, name and phone number or email.
-3. Customer verifies the OTP. Use the visible local demo code in development.
-4. The API validates the table against the restaurant and opens or joins the active dining session.
-5. The customer chooses VEG or NON-VEG and explores the menu.
-6. Dish details show description, chef note, ingredients, allergens, spice level and seeded aggregate rating.
-7. Customer adds dishes to the cart and places an order.
-8. The API calculates the total from current database prices; it does not trust a client-supplied price.
-9. The customer can press the red **CALL WAITER** button. All connected, on-duty waiters at that restaurant receive the table request. The first waiter to claim it becomes responsible. If no waiter is on duty, the manager role receives the fallback alert.
+1. Customer scans the common restaurant QR code and opens `/r/demo-cafe`.
+2. Splash screen plays the DineFlow introduction animation (~2.5s) once per session.
+3. Customer signs in directly using **Full name** and **Phone number or email address** (without any staff selector), then verifies the 6-digit OTP.
+4. Customer enters the table number on the **"Which table are you sitting at?"** screen, and the API validates it against the restaurant and opens/joins the shared table session.
+5. The customer chooses VEG or NON-VEG and explores smart time-based menus grouped by category.
+6. Dish details show description, chef note, ingredients, allergens, spice level and seeded/verified aggregate ratings.
+7. Customer adds dishes to the cart, places orders, views real-time order statuses, previews bills, splits bills (equal, item-based, or custom amounts), and submits verified dish reviews.
+8. The API calculates totals from current database prices; it does not trust client-supplied prices.
+9. The customer can press the red **CALL WAITER** button. All connected, on-duty waiters at that restaurant receive the table request. The first waiter to claim it becomes responsible. If no waiter is on duty, both Manager and Cashier receive the fallback alert.
 
 ## 5. Staff roles
 
 ### Manager
 
-- View restaurant overview counts.
-- View tables and active sessions.
-- Add tables.
-- View staff and change waiter duty state.
-- View menu and add categories/menu items through the API.
-- Close a table session only after open orders and service requests are resolved.
+- Edit Hotel / Restaurant Name and Restaurant Display Name (`RESTAURANT PROFILE & BRANDING`), automatically logged in the audit trail and propagated across customer and staff interfaces.
+- View restaurant overview, revenue reports, and verified customer feedback/reviews.
+- Manage Cashier, Waiter, Kitchen, and Manager accounts, waiter duty state, floor tables, and table session closing.
+- Full Food Management, dining-period schedule/timezone configuration, GST settings, and kitchen stock/removal request approvals.
+
+### Cashier
+
+- Dedicated workspace split into **BILLING** and **FOOD MANAGEMENT** tabs.
+- Generate immutable digital invoices with discounts, additional charges, CGST/SGST breakdown, printable/downloadable receipts, payment recording (`PAID`/`PENDING`/`PARTIAL`), billing history search, and Equal / Item-based / Custom split-bill settlement.
+- Share basic Food Management (add/edit/reprice/hide/restore/delete dishes, preview 4 periods) and approve/reject kitchen stock alerts — while blocked (`403`) from Manager-only identity, staff, schedule, tax, report, and table controls.
 
 ### Waiter
 
 - Go on duty or off duty.
-- View pending calls while on duty and requests assigned to them.
-- Claim a pending request (only if active and on duty).
-- Complete their accepted requests.
-- View open orders and mark fully ready orders as served.
+- View assigned tables, pending calls while on duty, active claimed requests, and previously completed service requests.
+- Claim a pending request (first-waiter-wins atomic DB lock) and mark requests completed.
+- View open orders and mark ready orders as served.
 
 ### Kitchen
 
-- Must select a VEG or NON_VEG queue.
-- View only the selected food type in that queue.
-- Move items through PLACED → PREPARING → READY.
-- Cannot skip a kitchen status transition.
+- Select `VEG ORDERS` (green indicator) or `NON-VEG ORDERS` (red indicator).
+- View only the selected dietary section per queue and move items cleanly through `NEW / PLACED` → `ACCEPTED` → `PREPARING` → `READY` → `COMPLETED`.
+- Submit **MARK TEMPORARILY UNAVAILABLE** (immediately blocks customer ordering) and **REQUEST MENU REMOVAL** alerts to Manager & Cashier with structured reasons.
 
 The API enforces role and restaurant boundaries. Hiding UI controls is not considered authorization.
 
@@ -237,40 +241,62 @@ The app validates several unsafe production combinations at startup. Do not comm
 - `database/migrations/0002_order_idempotency_and_open_request_guard.sql` upgrades an existing original 0.1 prototype database with order idempotency and the active-service-request uniqueness guard.
 - Apply the upgrade to an existing database only once and back up the database first.
 
-## 9. Tests and quality checks
+## 9. Seeding, menu administration & quality checks
 
-Run backend tests:
+### Seed or re-seed the initial food catalogue (idempotent)
+
+On backend startup (`SEED_DEMO_DATA=true`), DineFlow automatically creates tables and runs `seed_demo(db)`. You can also run the idempotent CLI seeder manually at any time without creating duplicate items:
+
+```bash
+cd backend
+.venv/bin/python -m scripts.import_menu --dry-run
+.venv/bin/python -m scripts.import_menu
+.venv/bin/python -m scripts.verify_images
+```
+
+The official seed populates **88 distinct dish records** (76 rows from `DineFlow Complete Hotel Menu.pdf` + 12 Breakfast additions) across 10 categories (`BREAKFAST`, `THALIS & MEALS`, `BIRYANI`, `CURRIES`, `EVENING SNACKS & CHAAT`, `TANDOOR & STARTERS`, `INDO-CHINESE & RICE`, `BREADS`, `BEVERAGES`, `DESSERTS`) without duplicating dishes or overwriting existing Manager edits on re-run.
+
+- **Image asset audit:** See [`IMAGE_MAPPING_REPORT.md`](./IMAGE_MAPPING_REPORT.md) (`81` unique verified `.webp` photographs under `frontend/public/food-images/*.webp`, `7` dishes cleanly rendered in an explicit **Upload Needed** state with zero broken links or unrelated image substitutions).
+- **Schedules (`Asia/Kolkata`):** `BREAKFAST` `07:00–11:00`, `LUNCH` `12:00–16:00`, `EVENING_SNACKS` `16:00–19:00`, `DINNER` `19:30–23:00` (with `11:00–12:00` and `19:00–19:30` transition windows showing all-day `BEVERAGES` and `DESSERTS`).
+
+### Managing dishes, prices, variants, periods & photos (Manager / Cashier)
+
+1. Open `/staff/login` (bypasses the customer splash intro) and sign in as Manager or Cashier.
+2. In **Food Management**, create or edit dishes, configure structured variants (e.g. `Half ₹320 / Full ₹580`), mark `Chef's Signature`, upload `.jpg`/`.png`/`.webp` photos (validated by magic-bytes and size limits), assign periods, toggle availability, or archive/restore records without losing historical orders/invoices.
+3. Assigning/updating numeric prices immediately reflects on new orders while past orders & finalized invoices preserve immutable snapshots.
+
+### Customer entry & replaying the DineFlow Logo Intro
+
+- Fresh visits to `/` (when not restoring an already-active table session) play the **2.75s Midnight Navy & Champagne Gold DineFlow logo introduction** (`Scan. Explore. Order. Connect. Enjoy.` / `A better way to experience dining.`) before revealing the customer OTP login.
+- Logo asset paths live centrally in `frontend/src/brandConfig.ts` for easy single-point replacement.
+- To replay the introduction animation at any time for testing or demos, click **"Replay intro"** on the customer login/footer bar or open `http://localhost:5173/?intro=1` (or `?replayIntro=1`).
+
+### Automated backend checks & frontend production build
+
+Run backend checks:
 
 ```bash
 cd backend
 pip install -r requirements-dev.txt
-PYTHONPATH=. pytest
-python -m compileall -q app tests
+.venv/bin/python -m compileall -q app scripts tests
+.venv/bin/pytest -v
 ```
 
-The current automated suite covers:
-
-- Customer OTP and table-session creation.
-- Menu filtering.
-- Order placement and idempotent retry behavior.
-- Rejection of an idempotency key reused with a different payload.
-- Customer session-participant enforcement.
-- Waiter call, claim and completion.
-- Role-based access restrictions.
-- One-use WebSocket ticket behavior.
-- Security response headers and tampered-token rejection.
-- Off-duty waiter rejection.
-- Kitchen VEG filtering and legal status transitions.
-
-For the frontend:
+Run frontend type-check and production build:
 
 ```bash
 cd frontend
 npm install
+npx tsc -b
 npm run build
 ```
 
-The frontend dependency installation/build must be run in your development environment. This delivery session could not complete `npm install` because the package registry request timed out, so a full dependency-backed frontend type-check/build has not been claimed here.
+The automated backend suite (`33` tests) covers:
+
+- Official 88-dish catalogue completeness, 12 Breakfast additions & exact prices, Paneer Tikka `Chef's Signature` deduplication, idempotent seed & `--dry-run`, variant ordering & price snapshots, and `409` protection on unpriced dishes.
+- Time-based dining periods (`BREAKFAST` 07:00–11:00, transition windows 11:00–12:00 & 19:00–19:30, `LUNCH` 12:00–16:00, `EVENING_SNACKS` 16:00–19:00, `DINNER` 19:30–23:00), period-restricted order rejection, and Manager `hide_unavailable_items` toggle.
+- Tax-inclusive & tax-exclusive GST calculations, Cashier itemized invoices, Equal/Item/Custom deterministic split rounding (remainder paise to final share), and cross-tenant restaurant isolation.
+- Role-based access boundaries (`MANAGER`, `CASHIER`, `WAITER`, `KITCHEN`, `CUSTOMER`), Kitchen `VEG`/`NON-VEG` item splitting, unavailability/removal alert approvals, audit logging, WebSocket ticket security, and file-upload validation.
 
 ## 10. Suggested development sequence
 

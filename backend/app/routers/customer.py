@@ -10,12 +10,15 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
 from ..dependencies import Actor, require_roles
+from ..meal_periods import parse_meal_periods_json, resolve_menu_window
 from ..models import (
     Customer,
     CustomerOrder,
     DiningSession,
     DiningTable,
     FoodReview,
+    Invoice,
+    MenuCategory,
     MenuItem,
     OrderItem,
     Restaurant,
@@ -24,6 +27,7 @@ from ..models import (
     SessionParticipant,
     StaffUser,
 )
+from ..money import compute_tax_breakdown
 from ..realtime import staff_hub
 from ..schemas import FoodReviewCreateIn, OrderCreateIn, ServiceRequestIn, SessionCreateIn, SessionOut
 
@@ -83,7 +87,6 @@ def open_or_join_session(
             db.commit()
         except IntegrityError:
             db.rollback()
-            # Concurrent join already inserted this customer as a participant.
             existing = db.query(SessionParticipant).filter_by(
                 session_id=session.id, customer_id=actor.subject_id
             ).first()
@@ -117,7 +120,12 @@ async def create_order(
         "session_id": payload.session_id,
         "customer_note": payload.customer_note.strip(),
         "items": [
-            {"menu_item_id": line.menu_item_id, "quantity": line.quantity, "note": line.note.strip()}
+            {
+                "menu_item_id": line.menu_item_id,
+                "variant_id": line.variant_id,
+                "quantity": line.quantity,
+                "note": line.note.strip(),
+            }
             for line in payload.items
         ],
     }
@@ -149,17 +157,79 @@ async def create_order(
     if not participant:
         raise HTTPException(status_code=403, detail="You are not a participant in this table session")
 
+    restaurant = db.get(Restaurant, session.restaurant_id)
+    if not restaurant or not restaurant.is_active:
+        raise HTTPException(status_code=404, detail="Restaurant is not active")
+    window = resolve_menu_window(db, restaurant)
+
     menu_ids = {line.menu_item_id for line in payload.items}
-    menu_items = db.query(MenuItem).filter(
-        MenuItem.id.in_(menu_ids),
-        MenuItem.restaurant_id == session.restaurant_id,
-        MenuItem.is_available.is_(True),
-    ).all()
+    menu_items = (
+        db.query(MenuItem)
+        .options(selectinload(MenuItem.variants))
+        .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
+        .filter(
+            MenuItem.id.in_(menu_ids),
+            MenuItem.restaurant_id == session.restaurant_id,
+            MenuItem.is_archived.is_(False),
+            MenuCategory.is_active.is_(True),
+        )
+        .all()
+    )
     menu_by_id = {item.id: item for item in menu_items}
     if len(menu_by_id) != len(menu_ids):
         raise HTTPException(status_code=400, detail="One or more menu items are unavailable")
 
-    total = sum(menu_by_id[line.menu_item_id].price_paise * line.quantity for line in payload.items)
+    active_period_key = window.active_period.period_key if window.active_period else None
+    resolved_lines: list[tuple[object, MenuItem, int, int | None, str]] = []
+    for line in payload.items:
+        menu = menu_by_id[line.menu_item_id]
+        if menu.availability_status == "OUT_OF_STOCK":
+            raise HTTPException(status_code=409, detail=f"{menu.name} is currently out of stock")
+        if (
+            menu.availability_status != "AVAILABLE"
+            or not menu.is_available
+            or menu.food_type not in {"VEG", "NON_VEG"}
+            or not menu.dietary_verified
+        ):
+            raise HTTPException(status_code=400, detail=f"{menu.name} is currently unavailable")
+
+        if not menu.is_all_day:
+            periods = parse_meal_periods_json(menu.meal_periods)
+            if active_period_key is None:
+                raise HTTPException(status_code=409, detail=f"{menu.name} is not available outside dining hours")
+            if active_period_key not in periods:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{menu.name} is not available during {window.active_period.label}",
+                )
+
+        variants = [v for v in (menu.variants or [])]
+        selected_variant = None
+        if line.variant_id is not None:
+            selected_variant = next((v for v in variants if v.id == line.variant_id), None)
+            if not selected_variant or not selected_variant.is_available:
+                raise HTTPException(status_code=409, detail=f"Selected option for {menu.name} is currently unavailable")
+        elif variants:
+            available_variants = [v for v in variants if v.is_available]
+            if not available_variants:
+                raise HTTPException(status_code=409, detail=f"{menu.name} has no available options right now")
+            selected_variant = next((v for v in available_variants if v.is_default), available_variants[0])
+
+        effective_price = (
+            selected_variant.price_paise
+            if selected_variant is not None and selected_variant.price_paise is not None
+            else menu.price_paise
+        )
+        if effective_price is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{menu.name}: Price to be confirmed — ordering opens once staff enters a price",
+            )
+        variant_id = selected_variant.id if selected_variant is not None else None
+        variant_label = selected_variant.label if selected_variant is not None else ""
+        resolved_lines.append((line, menu, int(effective_price), variant_id, variant_label))
+
+    total = sum(unit_price * line.quantity for line, _, unit_price, _, _ in resolved_lines)
     if total > 500_000_000:
         raise HTTPException(status_code=422, detail="Order total exceeds the supported limit")
 
@@ -177,16 +247,17 @@ async def create_order(
     try:
         db.add(order)
         db.flush()
-        for line in payload.items:
-            menu = menu_by_id[line.menu_item_id]
+        for line, menu, unit_price, variant_id, variant_label in resolved_lines:
             db.add(OrderItem(
                 order_id=order.id,
                 menu_item_id=menu.id,
+                variant_id=variant_id,
                 item_name_snapshot=menu.name,
+                variant_label_snapshot=variant_label,
                 food_type=menu.food_type,
-                unit_price_paise=menu.price_paise,
+                unit_price_paise=unit_price,
                 quantity=line.quantity,
-                line_total_paise=menu.price_paise * line.quantity,
+                line_total_paise=unit_price * line.quantity,
                 note=line.note.strip(),
             ))
         db.commit()
@@ -211,7 +282,7 @@ async def create_order(
     await staff_hub.broadcast(
         session.restaurant_id,
         {"type": "ORDER_PLACED", "order_id": order.id, "table_number": table_number},
-        roles={"KITCHEN", "WAITER", "MANAGER"},
+        roles={"KITCHEN", "WAITER", "MANAGER", "CASHIER"},
     )
     return {
         "id": order.id,
@@ -258,6 +329,8 @@ def list_session_orders(
                 {
                     "id": item.id,
                     "menu_item_id": item.menu_item_id,
+                    "variant_id": item.variant_id,
+                    "variant_label": item.variant_label_snapshot or "",
                     "item_name": item.item_name_snapshot,
                     "food_type": item.food_type,
                     "quantity": item.quantity,
@@ -329,7 +402,7 @@ async def create_service_request(
         is_active=True,
         is_on_duty=True,
     ).count()
-    target_roles = {"WAITER", "MANAGER"} if on_duty_count else {"MANAGER"}
+    target_roles = {"WAITER", "MANAGER"} if on_duty_count else {"MANAGER", "CASHIER"}
     await staff_hub.broadcast(
         session.restaurant_id,
         {
@@ -344,7 +417,7 @@ async def create_service_request(
     message = (
         "All on-duty waiters have been notified"
         if on_duty_count
-        else "No waiters are currently on duty; the manager has been notified"
+        else "No waiters are currently on duty; the manager and cashier have been notified"
     )
     return {"id": request.id, "status": request.status, "message": message}
 
@@ -406,6 +479,8 @@ def get_session_bill(
                 "order_id": order.id,
                 "item_id": item.id,
                 "menu_item_id": item.menu_item_id,
+                "variant_id": item.variant_id,
+                "variant_label": item.variant_label_snapshot or "",
                 "item_name": item.item_name_snapshot,
                 "quantity": item.quantity,
                 "unit_price_paise": item.unit_price_paise,
@@ -414,27 +489,69 @@ def get_session_bill(
             })
         if order_has_billable_item:
             active_orders_count += 1
+    restaurant = db.get(Restaurant, session.restaurant_id)
     config = db.query(RestaurantTaxConfig).filter_by(restaurant_id=session.restaurant_id).first()
     cgst_bps = config.cgst_rate_bps if config else 0
     sgst_bps = config.sgst_rate_bps if config else 0
-    cgst_paise = (subtotal * cgst_bps + 5000) // 10000
-    sgst_paise = (subtotal * sgst_bps + 5000) // 10000
+    tax_inclusive = bool(config.tax_inclusive) if config else False
     table = db.get(DiningTable, session.table_id)
+    session_invoices = (
+        db.query(Invoice)
+        .filter(Invoice.session_id == session.id, Invoice.payment_status != "VOID")
+        .order_by(Invoice.created_at.desc())
+        .all()
+    )
+    discount_paise = sum(inv.discount_paise for inv in session_invoices)
+    additional_charge_paise = sum(inv.additional_charge_paise for inv in session_invoices)
+    if session_invoices and len(session_invoices) == 1 and len(lines) == len(session_invoices[0].items):
+        # Reflect cashier-issued immutable invoice amounts when all session items are on the finalized invoice.
+        inv0 = session_invoices[0]
+        cgst_paise = inv0.cgst_paise
+        sgst_paise = inv0.sgst_paise
+        total_paise = inv0.total_paise
+        tax_inclusive = bool(inv0.tax_inclusive_snapshot)
+    else:
+        tax_calc = compute_tax_breakdown(
+            subtotal_paise=subtotal,
+            discount_paise=discount_paise,
+            additional_charge_paise=additional_charge_paise,
+            cgst_rate_bps=cgst_bps,
+            sgst_rate_bps=sgst_bps,
+            tax_inclusive=tax_inclusive,
+        )
+        cgst_paise = tax_calc["cgst_paise"]
+        sgst_paise = tax_calc["sgst_paise"]
+        total_paise = tax_calc["total_paise"]
+
     return {
         "session_id": session.id,
         "restaurant_id": session.restaurant_id,
+        "restaurant_name": restaurant.name if restaurant else "DineFlow",
+        "restaurant_display_name": (restaurant.display_name or restaurant.name) if restaurant else "DineFlow",
         "table_number": table.table_number if table else "—",
         "currency": "INR",
         "items": lines,
         "subtotal_paise": subtotal,
+        "discount_paise": discount_paise,
+        "additional_charge_paise": additional_charge_paise,
         "cgst_rate_bps": cgst_bps,
         "sgst_rate_bps": sgst_bps,
         "cgst_paise": cgst_paise,
         "sgst_paise": sgst_paise,
-        "total_paise": subtotal + cgst_paise + sgst_paise,
+        "tax_inclusive": tax_inclusive,
+        "total_paise": total_paise,
         "tax_label": config.tax_label if config else "Tax configuration not set",
         "is_demo_tax_config": bool(config and "demo" in config.tax_label.casefold()),
         "orders_count": active_orders_count,
+        "invoices": [
+            {
+                "id": inv.id,
+                "invoice_number": inv.invoice_number,
+                "payment_status": inv.payment_status,
+                "total_paise": inv.total_paise,
+            }
+            for inv in session_invoices
+        ],
     }
 
 
@@ -484,8 +601,6 @@ def create_food_review(
         is_visible=True,
     )
     db.add(review)
-    # Blend the new verified review into the locked aggregate instead of
-    # discarding any imported/seeded rating history already on the menu item.
     old_count = max(0, int(item.review_count or 0))
     old_average_hundredths = max(0, int(item.average_rating or 0))
     new_count = old_count + 1

@@ -38,7 +38,7 @@ def get_actor(
         exists = db.get(Customer, actor.subject_id)
         if not exists or actor.restaurant_id is not None:
             exists = None
-    elif actor.role in {"MANAGER", "WAITER", "KITCHEN"}:
+    elif actor.role in {"MANAGER", "CASHIER", "WAITER", "KITCHEN"}:
         exists = db.get(StaffUser, actor.subject_id)
         if exists and (
             not exists.is_active

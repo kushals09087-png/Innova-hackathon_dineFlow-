@@ -28,12 +28,36 @@ CREATE TABLE otp_challenges (
 CREATE TABLE restaurants (
 	id SERIAL NOT NULL, 
 	name VARCHAR(160) NOT NULL, 
+	display_name VARCHAR(160) NOT NULL DEFAULT '', 
 	slug VARCHAR(100) NOT NULL, 
 	logo_url VARCHAR(500), 
 	tagline VARCHAR(240), 
+	timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Kolkata', 
+	hide_unavailable_items BOOLEAN NOT NULL DEFAULT FALSE, 
 	is_active BOOLEAN NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id)
+);
+
+CREATE TABLE meal_period_configs (
+	id SERIAL NOT NULL, 
+	restaurant_id INTEGER NOT NULL, 
+	period_key VARCHAR(24) NOT NULL, 
+	label VARCHAR(60) NOT NULL, 
+	heading VARCHAR(160) NOT NULL, 
+	tagline VARCHAR(240) NOT NULL, 
+	start_minute INTEGER NOT NULL, 
+	end_minute INTEGER NOT NULL, 
+	display_order INTEGER NOT NULL, 
+	is_active BOOLEAN NOT NULL, 
+	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT uq_restaurant_meal_period UNIQUE (restaurant_id, period_key), 
+	CONSTRAINT ck_meal_period_key CHECK (period_key IN ('BREAKFAST', 'LUNCH', 'EVENING_SNACKS', 'DINNER')), 
+	CONSTRAINT ck_meal_period_start CHECK (start_minute >= 0 AND start_minute < 1440), 
+	CONSTRAINT ck_meal_period_end CHECK (end_minute >= 1 AND end_minute <= 1440), 
+	CONSTRAINT ck_meal_period_distinct_bounds CHECK (start_minute != end_minute), 
+	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE
 );
 
 CREATE TABLE dining_tables (
@@ -65,6 +89,7 @@ CREATE TABLE restaurant_tax_configs (
 	restaurant_id INTEGER NOT NULL, 
 	cgst_rate_bps INTEGER NOT NULL, 
 	sgst_rate_bps INTEGER NOT NULL, 
+	tax_inclusive BOOLEAN NOT NULL DEFAULT FALSE, 
 	tax_label VARCHAR(80) NOT NULL, 
 	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id), 
@@ -84,7 +109,7 @@ CREATE TABLE staff_users (
 	is_on_duty BOOLEAN NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id), 
-	CONSTRAINT ck_staff_role CHECK (role IN ('MANAGER', 'WAITER', 'KITCHEN')), 
+	CONSTRAINT ck_staff_role CHECK (role IN ('MANAGER', 'CASHIER', 'WAITER', 'KITCHEN')), 
 	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE
 );
 
@@ -105,25 +130,99 @@ CREATE TABLE menu_items (
 	id SERIAL NOT NULL, 
 	restaurant_id INTEGER NOT NULL, 
 	category_id INTEGER NOT NULL, 
+	slug VARCHAR(160) NOT NULL DEFAULT '', 
 	name VARCHAR(140) NOT NULL, 
 	description TEXT NOT NULL, 
 	chef_description TEXT NOT NULL, 
-	food_type VARCHAR(10) NOT NULL, 
-	price_paise INTEGER NOT NULL, 
-	spice_level INTEGER NOT NULL, 
+	food_type VARCHAR(16) NOT NULL, 
+	price_paise INTEGER, 
+	spice_level INTEGER, 
+	spice_profile VARCHAR(64) NOT NULL DEFAULT '', 
+	is_chef_signature BOOLEAN NOT NULL DEFAULT FALSE, 
 	ingredients TEXT NOT NULL, 
 	allergens TEXT NOT NULL, 
 	image_url VARCHAR(500), 
 	average_rating INTEGER NOT NULL, 
 	review_count INTEGER NOT NULL, 
+	availability_status VARCHAR(20) NOT NULL, 
 	is_available BOOLEAN NOT NULL, 
+	is_archived BOOLEAN NOT NULL, 
+	archived_at TIMESTAMP WITH TIME ZONE, 
+	archived_by_staff_id INTEGER, 
+	dietary_verified BOOLEAN NOT NULL, 
+	ingredients_verified BOOLEAN NOT NULL, 
+	meal_periods TEXT NOT NULL, 
+	is_all_day BOOLEAN NOT NULL, 
+	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_menu_price_nonnegative CHECK (price_paise IS NULL OR price_paise >= 0), 
+	CONSTRAINT ck_menu_spice_level CHECK (spice_level IS NULL OR (spice_level >= 0 AND spice_level <= 5)), 
+	CONSTRAINT ck_menu_food_type CHECK (food_type IN ('VEG', 'NON_VEG', 'UNVERIFIED')), 
+	CONSTRAINT ck_menu_availability_status CHECK (availability_status IN ('AVAILABLE', 'OUT_OF_STOCK', 'INACTIVE', 'DRAFT')), 
+	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE, 
+	FOREIGN KEY(category_id) REFERENCES menu_categories (id) ON DELETE RESTRICT, 
+	FOREIGN KEY(archived_by_staff_id) REFERENCES staff_users (id) ON DELETE SET NULL
+);
+
+CREATE TABLE menu_item_variants (
+	id SERIAL NOT NULL, 
+	menu_item_id INTEGER NOT NULL, 
+	label VARCHAR(80) NOT NULL, 
+	price_paise INTEGER, 
+	is_default BOOLEAN NOT NULL DEFAULT FALSE, 
+	is_available BOOLEAN NOT NULL DEFAULT TRUE, 
+	display_order INTEGER NOT NULL DEFAULT 0, 
+	PRIMARY KEY (id), 
+	CONSTRAINT uq_menu_item_variant_label UNIQUE (menu_item_id, label), 
+	CONSTRAINT ck_variant_price_nonnegative CHECK (price_paise IS NULL OR price_paise >= 0), 
+	FOREIGN KEY(menu_item_id) REFERENCES menu_items (id) ON DELETE CASCADE
+);
+
+CREATE INDEX ix_menu_item_variants_menu_item_id ON menu_item_variants (menu_item_id);
+CREATE UNIQUE INDEX uq_menu_item_restaurant_slug ON menu_items (restaurant_id, slug) WHERE slug != '';
+CREATE INDEX ix_menu_items_slug ON menu_items (slug);
+
+CREATE TABLE menu_availability_requests (
+	id SERIAL NOT NULL, 
+	restaurant_id INTEGER NOT NULL, 
+	menu_item_id INTEGER NOT NULL, 
+	requested_by_staff_id INTEGER NOT NULL, 
+	reviewed_by_staff_id INTEGER, 
+	kitchen_section VARCHAR(16) NOT NULL, 
+	request_type VARCHAR(24) NOT NULL, 
+	reason VARCHAR(140) NOT NULL, 
+	note TEXT NOT NULL, 
+	status VARCHAR(16) NOT NULL, 
+	review_note TEXT NOT NULL, 
+	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	reviewed_at TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_menu_req_type CHECK (request_type IN ('MARK_UNAVAILABLE', 'REQUEST_REMOVAL')), 
+	CONSTRAINT ck_menu_req_status CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')), 
+	CONSTRAINT ck_menu_req_section CHECK (kitchen_section IN ('VEG', 'NON_VEG', 'ALL')), 
+	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE, 
+	FOREIGN KEY(menu_item_id) REFERENCES menu_items (id) ON DELETE CASCADE, 
+	FOREIGN KEY(requested_by_staff_id) REFERENCES staff_users (id) ON DELETE CASCADE, 
+	FOREIGN KEY(reviewed_by_staff_id) REFERENCES staff_users (id) ON DELETE SET NULL
+);
+
+CREATE TABLE menu_audit_logs (
+	id SERIAL NOT NULL, 
+	restaurant_id INTEGER NOT NULL, 
+	entity_type VARCHAR(24) NOT NULL DEFAULT 'MENU', 
+	menu_item_id INTEGER, 
+	item_name VARCHAR(140) NOT NULL, 
+	actor_staff_id INTEGER, 
+	actor_name VARCHAR(120) NOT NULL, 
+	actor_role VARCHAR(20) NOT NULL, 
+	action VARCHAR(48) NOT NULL, 
+	details TEXT NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id), 
-	CONSTRAINT ck_menu_price_nonnegative CHECK (price_paise >= 0), 
-	CONSTRAINT ck_menu_spice_level CHECK (spice_level >= 0 AND spice_level <= 5), 
-	CONSTRAINT ck_menu_food_type CHECK (food_type IN ('VEG', 'NON_VEG')), 
 	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE, 
-	FOREIGN KEY(category_id) REFERENCES menu_categories (id) ON DELETE RESTRICT
+	FOREIGN KEY(menu_item_id) REFERENCES menu_items (id) ON DELETE SET NULL, 
+	FOREIGN KEY(actor_staff_id) REFERENCES staff_users (id) ON DELETE SET NULL
 );
 
 CREATE TABLE customer_orders (
@@ -141,7 +240,7 @@ CREATE TABLE customer_orders (
 	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id), 
 	CONSTRAINT ck_order_total_nonnegative CHECK (total_paise >= 0), 
-	CONSTRAINT ck_order_status CHECK (status IN ('PLACED', 'PREPARING', 'READY', 'SERVED', 'CANCELLED')), 
+	CONSTRAINT ck_order_status CHECK (status IN ('NEW', 'PLACED', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'CANCELLED')), 
 	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE, 
 	FOREIGN KEY(table_id) REFERENCES dining_tables (id) ON DELETE RESTRICT, 
 	FOREIGN KEY(session_id) REFERENCES dining_sessions (id) ON DELETE RESTRICT, 
@@ -186,7 +285,9 @@ CREATE TABLE order_items (
 	id SERIAL NOT NULL, 
 	order_id INTEGER NOT NULL, 
 	menu_item_id INTEGER NOT NULL, 
+	variant_id INTEGER, 
 	item_name_snapshot VARCHAR(140) NOT NULL, 
+	variant_label_snapshot VARCHAR(80) NOT NULL DEFAULT '', 
 	food_type VARCHAR(10) NOT NULL, 
 	unit_price_paise INTEGER NOT NULL, 
 	quantity INTEGER NOT NULL, 
@@ -198,7 +299,7 @@ CREATE TABLE order_items (
 	CONSTRAINT ck_order_item_prices CHECK (unit_price_paise >= 0 AND line_total_paise >= 0), 
 	CONSTRAINT ck_order_item_line_total CHECK (line_total_paise = unit_price_paise * quantity), 
 	CONSTRAINT ck_order_item_food_type CHECK (food_type IN ('VEG', 'NON_VEG')), 
-	CONSTRAINT ck_order_item_status CHECK (status IN ('PLACED', 'PREPARING', 'READY', 'CANCELLED')), 
+	CONSTRAINT ck_order_item_status CHECK (status IN ('NEW', 'PLACED', 'ACCEPTED', 'PREPARING', 'READY', 'COMPLETED', 'CANCELLED')), 
 	FOREIGN KEY(order_id) REFERENCES customer_orders (id) ON DELETE CASCADE, 
 	FOREIGN KEY(menu_item_id) REFERENCES menu_items (id) ON DELETE RESTRICT
 );
@@ -234,6 +335,8 @@ CREATE INDEX ix_otp_challenges_identifier ON otp_challenges (identifier);
 
 CREATE UNIQUE INDEX ix_restaurants_slug ON restaurants (slug);
 
+CREATE INDEX ix_meal_period_configs_restaurant_id ON meal_period_configs (restaurant_id);
+
 CREATE INDEX ix_dining_tables_restaurant_id ON dining_tables (restaurant_id);
 
 CREATE INDEX ix_menu_categories_restaurant_id ON menu_categories (restaurant_id);
@@ -257,6 +360,12 @@ CREATE INDEX ix_dining_sessions_restaurant_id ON dining_sessions (restaurant_id)
 CREATE INDEX ix_menu_items_category_id ON menu_items (category_id);
 
 CREATE INDEX ix_menu_items_restaurant_id ON menu_items (restaurant_id);
+
+CREATE INDEX ix_menu_items_availability_status ON menu_items (availability_status);
+
+CREATE INDEX ix_menu_items_is_archived ON menu_items (is_archived);
+
+CREATE INDEX ix_menu_items_restaurant_status_archived ON menu_items (restaurant_id, availability_status, is_archived);
 
 CREATE INDEX ix_customer_orders_session_id ON customer_orders (session_id);
 
@@ -309,3 +418,85 @@ CREATE INDEX ix_food_reviews_restaurant_id ON food_reviews (restaurant_id);
 CREATE INDEX ix_food_reviews_menu_item_id ON food_reviews (menu_item_id);
 
 CREATE INDEX ix_food_reviews_customer_id ON food_reviews (customer_id);
+
+CREATE INDEX ix_menu_requests_restaurant_status ON menu_availability_requests (restaurant_id, status, created_at);
+
+CREATE INDEX ix_menu_audit_logs_restaurant_created ON menu_audit_logs (restaurant_id, created_at);
+
+CREATE TABLE invoices (
+	id SERIAL NOT NULL, 
+	restaurant_id INTEGER NOT NULL, 
+	session_id INTEGER, 
+	invoice_number VARCHAR(40) NOT NULL, 
+	table_number VARCHAR(24) NOT NULL, 
+	restaurant_name_snapshot VARCHAR(160) NOT NULL, 
+	restaurant_display_name_snapshot VARCHAR(160) NOT NULL, 
+	order_ids_json TEXT NOT NULL, 
+	subtotal_paise INTEGER NOT NULL, 
+	discount_paise INTEGER NOT NULL, 
+	discount_label VARCHAR(120) NOT NULL, 
+	additional_charge_paise INTEGER NOT NULL, 
+	additional_charge_label VARCHAR(120) NOT NULL, 
+	cgst_rate_bps INTEGER NOT NULL, 
+	sgst_rate_bps INTEGER NOT NULL, 
+	cgst_paise INTEGER NOT NULL, 
+	sgst_paise INTEGER NOT NULL, 
+	tax_label VARCHAR(80) NOT NULL, 
+	tax_inclusive_snapshot BOOLEAN NOT NULL DEFAULT FALSE, 
+	total_paise INTEGER NOT NULL, 
+	payment_status VARCHAR(16) NOT NULL, 
+	payment_method VARCHAR(24) NOT NULL, 
+	split_mode VARCHAR(16) NOT NULL, 
+	created_by_staff_id INTEGER, 
+	created_by_name VARCHAR(120) NOT NULL, 
+	paid_by_staff_id INTEGER, 
+	paid_at TIMESTAMP WITH TIME ZONE, 
+	notes TEXT NOT NULL, 
+	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT uq_restaurant_invoice_number UNIQUE (restaurant_id, invoice_number), 
+	CONSTRAINT ck_invoice_subtotal_nonneg CHECK (subtotal_paise >= 0), 
+	CONSTRAINT ck_invoice_discount_nonneg CHECK (discount_paise >= 0), 
+	CONSTRAINT ck_invoice_charge_nonneg CHECK (additional_charge_paise >= 0), 
+	CONSTRAINT ck_invoice_total_nonneg CHECK (total_paise >= 0), 
+	CONSTRAINT ck_invoice_payment_status CHECK (payment_status IN ('PENDING', 'PARTIAL', 'PAID', 'VOID')), 
+	CONSTRAINT ck_invoice_payment_method CHECK (payment_method IN ('UNPAID', 'CASH', 'CARD', 'UPI', 'SPLIT')), 
+	CONSTRAINT ck_invoice_split_mode CHECK (split_mode IN ('NONE', 'EQUAL', 'ITEM', 'CUSTOM')), 
+	FOREIGN KEY(restaurant_id) REFERENCES restaurants (id) ON DELETE CASCADE, 
+	FOREIGN KEY(session_id) REFERENCES dining_sessions (id) ON DELETE SET NULL, 
+	FOREIGN KEY(created_by_staff_id) REFERENCES staff_users (id) ON DELETE SET NULL, 
+	FOREIGN KEY(paid_by_staff_id) REFERENCES staff_users (id) ON DELETE SET NULL
+);
+
+CREATE TABLE invoice_items (
+	id SERIAL NOT NULL, 
+	invoice_id INTEGER NOT NULL, 
+	order_id INTEGER NOT NULL, 
+	order_item_id INTEGER NOT NULL, 
+	menu_item_id INTEGER, 
+	item_name_snapshot VARCHAR(140) NOT NULL, 
+	variant_label_snapshot VARCHAR(80) NOT NULL DEFAULT '', 
+	food_type VARCHAR(10) NOT NULL, 
+	quantity INTEGER NOT NULL, 
+	unit_price_paise INTEGER NOT NULL, 
+	line_total_paise INTEGER NOT NULL, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(invoice_id) REFERENCES invoices (id) ON DELETE CASCADE
+);
+
+CREATE TABLE invoice_splits (
+	id SERIAL NOT NULL, 
+	invoice_id INTEGER NOT NULL, 
+	payer_label VARCHAR(80) NOT NULL, 
+	amount_paise INTEGER NOT NULL, 
+	allocated_items_json TEXT NOT NULL, 
+	payment_status VARCHAR(16) NOT NULL, 
+	payment_method VARCHAR(24) NOT NULL, 
+	paid_at TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_invoice_split_nonneg CHECK (amount_paise >= 0), 
+	CONSTRAINT ck_invoice_split_status CHECK (payment_status IN ('PENDING', 'PAID')), 
+	FOREIGN KEY(invoice_id) REFERENCES invoices (id) ON DELETE CASCADE
+);
+
+CREATE INDEX ix_invoices_restaurant_created ON invoices (restaurant_id, created_at);

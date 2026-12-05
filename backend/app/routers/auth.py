@@ -187,7 +187,7 @@ def staff_login(payload: StaffLoginIn, request: Request, db: Session = Depends(g
 
 
 @router.post("/staff/ws-ticket")
-async def create_staff_ws_ticket(actor: Actor = Depends(require_roles("MANAGER", "WAITER", "KITCHEN")), db: Session = Depends(get_db)):
+async def create_staff_ws_ticket(actor: Actor = Depends(require_roles("MANAGER", "CASHIER", "WAITER", "KITCHEN")), db: Session = Depends(get_db)):
     user = db.get(StaffUser, actor.subject_id)
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="Staff account is not active")

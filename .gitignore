@@ -6,5 +6,7 @@
 **/*.py[cod]
 **/node_modules/
 **/dist/
+**/*.tsbuildinfo
 **/*.db
+**/uploads/
 **/.DS_Store
