@@ -1285,12 +1285,23 @@ export function CustomerExperience() {
                 <button type="submit" className="primary-button full-button" disabled={busy}>
                   {busy ? 'Please wait…' : 'Continue'} <ArrowRight size={18} />
                 </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    if (!name.trim()) setName('Aarav Guest')
+                    setIdentifier('guest@dineflow.demo')
+                    setError('')
+                  }}
+                >
+                  Use Demo Guest (guest@dineflow.demo)
+                </button>
                 <p className="privacy-note"><ShieldCheck size={14} /> Next you'll choose your dining table.</p>
               </form>
             ) : (
               <form onSubmit={e => { e.preventDefault(); void verifyOtp() }}>
                 <div className="form-intro"><h3>Verify it's you.</h3><p>Enter the 6-digit code sent to <strong>{identifier}</strong>.</p></div>
-                {debugOtp && <div className="dev-otp"><span>Local demo OTP</span><strong>{debugOtp}</strong><small>In production this is sent by SMS/email.</small></div>}
+                {debugOtp && <div className="dev-otp"><span>{import.meta.env.DEV ? 'Local demo OTP' : 'Demo guest OTP'}</span><strong>{debugOtp}</strong><small>{import.meta.env.DEV ? 'In production this is sent by SMS/email.' : 'Verification code for reserved demo guest.'}</small></div>}
                 <label className="field-label" htmlFor="otp-input">Verification code</label>
                 <div className="input-wrap"><ShieldCheck size={18} /><input id="otp-input" value={otp} onChange={e => setOtp(e.target.value)} inputMode="numeric" maxLength={6} placeholder="6-digit code" /></div>
                 <button type="submit" className="primary-button full-button" disabled={busy}>

@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     frontend_origin_regex: str = ""
     otp_expiry_minutes: int = Field(default=5, ge=2, le=10)
     demo_otp_enabled: bool = True
+    demo_showcase_enabled: bool = False
+    demo_showcase_otp: str = "246810"
     auto_create_schema: bool = True
     seed_demo_data: bool = True
     bootstrap_if_empty: bool = False
@@ -150,6 +152,9 @@ class Settings(BaseSettings):
                             break
             if chosen:
                 self.database_url = normalize_database_url(chosen)
+
+        if self.demo_showcase_enabled and (len(self.demo_showcase_otp) != 6 or not self.demo_showcase_otp.isdigit()):
+            raise ValueError("DEMO_SHOWCASE_OTP must be a 6-digit numeric code")
 
         if self.cors_origin_regex:
             if self.cors_origin_regex in _OVERLY_PERMISSIVE_ORIGIN_PATTERNS:

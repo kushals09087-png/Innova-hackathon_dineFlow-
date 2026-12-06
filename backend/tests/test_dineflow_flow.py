@@ -2666,6 +2666,38 @@ def test_vercel_serverless_readiness_guards(client, monkeypatch):
         assert recovered.headers["content-type"].startswith("audio/mpeg")
 
 
+def test_demo_showcase_otp_isolation(client, monkeypatch):
+    from app.routers import auth as auth_router
+
+    # In production with demo_showcase_enabled=True, only reserved demo accounts expose demo OTP
+    monkeypatch.setattr(auth_router.settings, "environment", "production")
+    monkeypatch.setattr(auth_router.settings, "demo_otp_enabled", False)
+    monkeypatch.setattr(auth_router.settings, "demo_showcase_enabled", True)
+    monkeypatch.setattr(auth_router.settings, "demo_showcase_otp", "246810")
+
+    real_req = client.post(
+        "/api/auth/customer/request-otp",
+        json={"name": "Real User", "identifier": "real.person@gmail.com"},
+    )
+    assert real_req.status_code == 200
+    assert real_req.json()["debug_otp"] is None
+
+    demo_req = client.post(
+        "/api/auth/customer/request-otp",
+        json={"name": "Aarav Guest", "identifier": "guest@dineflow.demo"},
+    )
+    assert demo_req.status_code == 200
+    assert demo_req.json()["debug_otp"] == "246810"
+
+    verify = client.post(
+        "/api/auth/customer/verify-otp",
+        json={"identifier": "guest@dineflow.demo", "code": "246810"},
+    )
+    assert verify.status_code == 200
+    assert verify.json()["role"] == "CUSTOMER"
+    assert verify.json()["name"] == "Aarav Guest"
+
+
 
 
 

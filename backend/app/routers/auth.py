@@ -20,6 +20,13 @@ from ..security import create_access_token, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
+_DEMO_SHOWCASE_IDENTIFIERS = frozenset({"guest@dineflow.demo", "+919999999999"})
+
+
+def _is_demo_showcase(identifier: str) -> bool:
+    return bool(settings.demo_showcase_enabled and identifier in _DEMO_SHOWCASE_IDENTIFIERS)
+
+
 # Pre-computed dummy hash used when a staff account is absent/inactive to equalize login timing.
 _DUMMY_PASSWORD_HASH = hash_password("DineflowDummyTimingGuard!987654")
 
@@ -58,17 +65,20 @@ def otp_digest(code: str, identifier: str) -> str:
 def request_customer_otp(payload: OTPRequestIn, request: Request, db: Session = Depends(get_db)):
     identifier, channel = normalise_identifier(payload.identifier)
     ip = client_ip(request)
-    rate_limiter.check(f"otp:ip:{ip}", limit=10, window_seconds=900)
-    rate_limiter.check(f"otp:id:{hashlib.sha256(identifier.encode()).hexdigest()}", limit=4, window_seconds=900)
+    is_showcase = _is_demo_showcase(identifier)
+    rate_limiter.check(f"otp:ip:{ip}", limit=25 if is_showcase else 10, window_seconds=900)
+    if not is_showcase:
+        rate_limiter.check(f"otp:id:{hashlib.sha256(identifier.encode()).hexdigest()}", limit=4, window_seconds=900)
 
     now = datetime.now(timezone.utc)
-    # Invalidate all previous outstanding codes for this contact before issuing a new one.
-    db.query(OtpChallenge).filter(
-        OtpChallenge.identifier == identifier,
-        OtpChallenge.consumed_at.is_(None),
-    ).update({OtpChallenge.consumed_at: now}, synchronize_session=False)
+    if not is_showcase:
+        # Invalidate all previous outstanding codes for this contact before issuing a new one.
+        db.query(OtpChallenge).filter(
+            OtpChallenge.identifier == identifier,
+            OtpChallenge.consumed_at.is_(None),
+        ).update({OtpChallenge.consumed_at: now}, synchronize_session=False)
 
-    code = f"{secrets.randbelow(1_000_000):06d}"
+    code = settings.demo_showcase_otp if is_showcase else f"{secrets.randbelow(1_000_000):06d}"
     challenge = OtpChallenge(
         identifier=identifier,
         channel=channel,
@@ -80,8 +90,12 @@ def request_customer_otp(payload: OTPRequestIn, request: Request, db: Session = 
     db.add(challenge)
     db.commit()
 
-    # Development-only demo code. Never expose an OTP in a production response.
-    debug_code = code if settings.env_name == "development" and settings.demo_otp_enabled else None
+    # Development-only debug code (or reserved demo showcase account when explicitly enabled).
+    debug_code = (
+        code
+        if is_showcase or (settings.env_name == "development" and settings.demo_otp_enabled)
+        else None
+    )
     return OTPRequestOut(
         message="Verification code generated. Check your registered contact method.",
         debug_otp=debug_code,
@@ -92,8 +106,10 @@ def request_customer_otp(payload: OTPRequestIn, request: Request, db: Session = 
 def verify_customer_otp(payload: OTPVerifyIn, request: Request, db: Session = Depends(get_db)):
     identifier, channel = normalise_identifier(payload.identifier)
     ip = client_ip(request)
+    is_showcase = _is_demo_showcase(identifier)
     rate_limiter.check(f"otp-verify:ip:{ip}", limit=30, window_seconds=900)
-    rate_limiter.check(f"otp-verify:id:{hashlib.sha256(identifier.encode()).hexdigest()}", limit=8, window_seconds=900)
+    if not is_showcase:
+        rate_limiter.check(f"otp-verify:id:{hashlib.sha256(identifier.encode()).hexdigest()}", limit=8, window_seconds=900)
 
     challenge = (
         db.query(OtpChallenge)
