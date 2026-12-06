@@ -2609,6 +2609,25 @@ def test_vercel_serverless_readiness_guards(client, monkeypatch):
     assert "https://dineflow-preview-123.vercel.app" in vercel_settings.cors_origins
     assert "dineflow-preview-123.vercel.app" in vercel_settings.trusted_hosts
 
+    with monkeypatch.context() as mp:
+        mp.delenv("PYTEST_CURRENT_TEST", raising=False)
+        mp.delenv("DATABASE_URL", raising=False)
+        mp.setenv("DINEFLOW_DATABASE_URL", "postgres://user:pass@ep-demo-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require")
+        neon_settings = Settings(
+            environment="production",
+            secret_key="y" * 64,
+            demo_otp_enabled=False,
+            auto_create_schema=False,
+            seed_demo_data=False,
+            bootstrap_if_empty=True,
+            frontend_origins="https://innova-hackathon-dine-flow.vercel.app",
+            allowed_hosts="innova-hackathon-dine-flow.vercel.app",
+        )
+        assert neon_settings.database_url == (
+            "postgresql+psycopg://user:pass@ep-demo-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require"
+        )
+        assert neon_settings.bootstrap_if_empty is True
+
     tts = TextToSpeechService(runtime_settings=Settings(voice_cache_dir="data/voice_cache"))
     assert tts.cache_root == Path("/tmp/dineflow_voice_cache")
 

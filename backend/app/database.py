@@ -23,6 +23,9 @@ if is_sqlite:
         cursor.close()
 else:
     is_serverless = bool(os.getenv("VERCEL"))
+    connect_args: dict[str, object] = {"connect_timeout": 5}
+    if is_serverless or "-pooler" in settings.database_url:
+        connect_args["prepare_threshold"] = None
     engine = create_engine(
         settings.database_url,
         future=True,
@@ -30,7 +33,7 @@ else:
         pool_size=2 if is_serverless else 10,
         max_overflow=3 if is_serverless else 20,
         pool_recycle=300 if is_serverless else 1800,
-        connect_args={"connect_timeout": 5},
+        connect_args=connect_args,
     )
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import logging
 import os
+import threading
 import time
 from uuid import uuid4
 
@@ -24,9 +25,49 @@ from .routers import auth, billing, customer, manager, public, staff, voice
 configure_logging()
 logger = logging.getLogger("dineflow.api")
 
+_BOOTSTRAPPED = False
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _ensure_production_bootstrap() -> None:
+    """Create missing tables & seed catalog once when Postgres starts empty."""
+    global _BOOTSTRAPPED
+    if _BOOTSTRAPPED or not settings.bootstrap_if_empty:
+        return
+    if settings.database_url.startswith("sqlite") or "PYTEST_CURRENT_TEST" in os.environ:
+        _BOOTSTRAPPED = True
+        return
+    with _BOOTSTRAP_LOCK:
+        if _BOOTSTRAPPED:
+            return
+        from .db_upgrade import ensure_additive_columns
+        from .seed import seed_demo
+
+        db = SessionLocal()
+        try:
+            if engine.dialect.name == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(884201)"))
+            Base.metadata.create_all(bind=db.connection(), checkfirst=True)
+            if db.query(Restaurant).count() == 0:
+                report = seed_demo(db, dry_run=False, overwrite_existing=False)
+                logger.info("Bootstrapped empty PostgreSQL catalog: %s", report.as_dict())
+            else:
+                db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.exception("Production database bootstrap failed: %s", type(exc).__name__)
+            raise
+        finally:
+            db.close()
+
+        ensure_additive_columns(engine)
+        _BOOTSTRAPPED = True
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if settings.bootstrap_if_empty and not _BOOTSTRAPPED:
+        await asyncio.to_thread(_ensure_production_bootstrap)
     if settings.auto_create_schema:
         from .db_upgrade import ensure_additive_columns
 
@@ -87,6 +128,8 @@ if settings.env_name != "development":
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    if settings.bootstrap_if_empty and not _BOOTSTRAPPED:
+        await asyncio.to_thread(_ensure_production_bootstrap)
     rid = (request.headers.get("X-Request-ID") or uuid4().hex[:16]).strip()[:64]
     token = request_id_ctx.set(rid)
     start = time.perf_counter()

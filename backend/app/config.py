@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     demo_otp_enabled: bool = True
     auto_create_schema: bool = True
     seed_demo_data: bool = True
+    bootstrap_if_empty: bool = False
     docs_enabled: bool = True
     allowed_hosts: str = "localhost,127.0.0.1"
 
@@ -124,11 +125,31 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
         if self.database_url == "sqlite:///./dineflow.db" and not os.getenv("PYTEST_CURRENT_TEST"):
-            for env_key in ("POSTGRES_URL", "STORAGE_POSTGRES_URL", "POSTGRES_PRISMA_URL", "DATABASE_URL_UNPOOLED"):
+            priority_keys = (
+                "DINEFLOW_DATABASE_URL",
+                "DINEFLOW_POSTGRES_URL",
+                "DINEFLOW_DATABASE_URL_UNPOOLED",
+                "DINEFLOW_POSTGRES_PRISMA_URL",
+                "POSTGRES_URL",
+                "STORAGE_POSTGRES_URL",
+                "POSTGRES_PRISMA_URL",
+                "DATABASE_URL_UNPOOLED",
+            )
+            chosen = ""
+            for env_key in priority_keys:
                 candidate = (os.getenv(env_key) or "").strip()
-                if candidate:
-                    self.database_url = normalize_database_url(candidate)
+                if candidate.startswith(("postgres://", "postgresql://")):
+                    chosen = candidate
                     break
+            if not chosen:
+                for env_key in sorted(os.environ):
+                    if env_key.endswith(("_DATABASE_URL", "_POSTGRES_URL")):
+                        candidate = (os.getenv(env_key) or "").strip()
+                        if candidate.startswith(("postgres://", "postgresql://")):
+                            chosen = candidate
+                            break
+            if chosen:
+                self.database_url = normalize_database_url(chosen)
 
         if self.cors_origin_regex:
             if self.cors_origin_regex in _OVERLY_PERMISSIVE_ORIGIN_PATTERNS:
