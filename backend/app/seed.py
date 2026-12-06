@@ -31,14 +31,16 @@ FOOD_IMAGES_DIR = Path(__file__).resolve().parents[2] / "frontend" / "public" / 
 
 
 def _resolve_verified_image_url(configured_url: str | None) -> str | None:
-    """Return local food image path only if the curated image asset exists on disk."""
+    """Return local food image path only if curated asset exists (or if running backend-only bundle)."""
     if not configured_url:
         return None
     if configured_url.startswith("/food-images/"):
         filename = configured_url.removeprefix("/food-images/")
         if "/" in filename or "\\" in filename:
             return None
-        return configured_url if (FOOD_IMAGES_DIR / filename).is_file() else None
+        if FOOD_IMAGES_DIR.is_dir():
+            return configured_url if (FOOD_IMAGES_DIR / filename).is_file() else None
+        return configured_url
     return configured_url
 
 

@@ -123,6 +123,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
+        if self.database_url == "sqlite:///./dineflow.db" and not os.getenv("PYTEST_CURRENT_TEST"):
+            for env_key in ("POSTGRES_URL", "STORAGE_POSTGRES_URL", "POSTGRES_PRISMA_URL", "DATABASE_URL_UNPOOLED"):
+                candidate = (os.getenv(env_key) or "").strip()
+                if candidate:
+                    self.database_url = normalize_database_url(candidate)
+                    break
+
         if self.cors_origin_regex:
             if self.cors_origin_regex in _OVERLY_PERMISSIVE_ORIGIN_PATTERNS:
                 raise ValueError("FRONTEND_ORIGIN_REGEX must pin an approved domain, not a wildcard catch-all")
