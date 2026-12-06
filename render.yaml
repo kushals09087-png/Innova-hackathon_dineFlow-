@@ -1,0 +1,46 @@
+databases:
+  - name: dineflow-db
+    databaseName: dineflow
+    user: dineflow
+    plan: free
+
+services:
+  - type: web
+    name: dineflow-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dineflow-db
+          property: connectionString
+      - key: FRONTEND_ORIGINS
+        value: https://innova-hackathon-dine-flow.vercel.app
+      - key: FRONTEND_ORIGIN_REGEX
+        value: ^https://innova-hackathon-dine-flow(-[a-z0-9-]+)?\.vercel\.app$
+      - key: ALLOWED_HOSTS
+        fromService:
+          type: web
+          name: dineflow-api
+          property: host
+      - key: AUTO_CREATE_SCHEMA
+        value: "false"
+      - key: SEED_DEMO_DATA
+        value: "false"
+      - key: DEMO_OTP_ENABLED
+        value: "false"
+      - key: DOCS_ENABLED
+        value: "false"
+      - key: SPEECH_STT_PROVIDER
+        value: browser_fallback
+      - key: SPEECH_TTS_PROVIDER
+        value: edge_neural
+      - key: VOICE_CACHE_DIR
+        value: data/voice_cache

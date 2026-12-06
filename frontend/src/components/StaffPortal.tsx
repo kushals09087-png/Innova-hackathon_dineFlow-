@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { ArrowLeft, ArrowRight, ChefHat, CreditCard, Eye, EyeOff, LogOut, ShieldCheck, Users } from 'lucide-react'
-import { api, clearAuth, getSavedUser, getToken, saveAuth } from '../api'
+import { api, clearAuth, DEFAULT_RESTAURANT_SLUG, getSavedUser, getToken, saveAuth } from '../api'
 import type { AuthUser, Restaurant, StaffMe } from '../types'
 import { BrandBanner, BrandMark } from './BrandMark'
 
@@ -24,7 +24,7 @@ export function StaffLogin() {
   const [restaurantName, setRestaurantName] = useState('DineFlow Demo Café')
 
   useEffect(() => {
-    api<Restaurant>('/public/restaurants/demo-cafe')
+    api<Restaurant>(`/public/restaurants/${encodeURIComponent(DEFAULT_RESTAURANT_SLUG)}`)
       .then(r => setRestaurantName(r.display_name || r.name))
       .catch(() => {})
   }, [])

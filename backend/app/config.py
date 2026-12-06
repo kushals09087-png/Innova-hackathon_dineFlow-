@@ -1,7 +1,31 @@
 from __future__ import annotations
 
-from pydantic import Field, model_validator
+import re
+
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_OVERLY_PERMISSIVE_ORIGIN_PATTERNS = {
+    ".*",
+    "^.*$",
+    ".+",
+    "^.+$",
+    "https?://.*",
+    "^https?://.*$",
+    "https://.*",
+    "^https://.*$",
+}
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL URLs to SQLAlchemy's `postgresql+psycopg://` driver dialect."""
+    cleaned = (raw_url or "").strip()
+    if cleaned.startswith("postgres://"):
+        return f"postgresql+psycopg://{cleaned.removeprefix('postgres://')}"
+    if cleaned.startswith("postgresql://"):
+        return f"postgresql+psycopg://{cleaned.removeprefix('postgresql://')}"
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -11,6 +35,7 @@ class Settings(BaseSettings):
     access_token_minutes: int = Field(default=45, ge=5, le=120)
     database_url: str = "sqlite:///./dineflow.db"
     frontend_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    frontend_origin_regex: str = ""
     otp_expiry_minutes: int = Field(default=5, ge=2, le=10)
     demo_otp_enabled: bool = True
     auto_create_schema: bool = True
@@ -32,6 +57,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _clean_database_url(cls, value: str) -> str:
+        return normalize_database_url(str(value or ""))
+
     @property
     def env_name(self) -> str:
         return self.environment.strip().lower()
@@ -41,11 +71,40 @@ class Settings(BaseSettings):
         return [origin.strip().rstrip("/") for origin in self.frontend_origins.split(",") if origin.strip()]
 
     @property
+    def cors_origin_regex(self) -> str | None:
+        raw = self.frontend_origin_regex.strip()
+        return raw or None
+
+    @property
     def trusted_hosts(self) -> list[str]:
         return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
 
+    def is_allowed_origin(self, origin: str | None) -> bool:
+        if not origin:
+            return True
+        cleaned = origin.strip().rstrip("/")
+        if "*" in self.cors_origins:
+            return True
+        if cleaned in self.cors_origins:
+            return True
+        pattern = self.cors_origin_regex
+        if pattern:
+            try:
+                return bool(re.fullmatch(pattern, cleaned))
+            except re.error:
+                return False
+        return False
+
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
+        if self.cors_origin_regex:
+            if self.cors_origin_regex in _OVERLY_PERMISSIVE_ORIGIN_PATTERNS:
+                raise ValueError("FRONTEND_ORIGIN_REGEX must pin an approved domain, not a wildcard catch-all")
+            try:
+                re.compile(self.cors_origin_regex)
+            except re.error as exc:
+                raise ValueError(f"FRONTEND_ORIGIN_REGEX is invalid regular expression: {exc}") from exc
+
         if self.env_name not in {"development", "dev", "local", "test", "testing"}:
             if len(self.secret_key) < 48 or self.secret_key.startswith("development-only"):
                 raise ValueError("Non-development environments require a unique SECRET_KEY of at least 48 characters")

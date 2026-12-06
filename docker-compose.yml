@@ -15,7 +15,9 @@ services:
     restart: unless-stopped
 
   backend:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     environment:
       ENVIRONMENT: development
       SECRET_KEY: ${SECRET_KEY:-development-only-change-this-secret-before-deploying-123456789}

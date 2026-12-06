@@ -10,13 +10,14 @@ from uuid import uuid4
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import settings
 from .database import Base, SessionLocal, engine
 from .logging_config import configure_logging, request_id_ctx
-from .models import DiningSession, SessionParticipant, StaffUser
+from .models import DiningSession, Restaurant, SessionParticipant, StaffUser
 from .realtime import customer_hub, customer_ws_tickets, staff_hub, ws_tickets
 from .routers import auth, billing, customer, manager, public, staff, voice
 
@@ -72,9 +73,11 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    allow_origin_regex=settings.cors_origin_regex,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Guest-Token", "X-Request-ID"],
+    expose_headers=["ETag", "X-Request-ID"],
     max_age=600,
 )
 
@@ -111,7 +114,7 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
     if path.startswith(("/api/auth", "/api/customer", "/api/staff", "/api/manager", "/api/billing")):
         response.headers.setdefault("Cache-Control", "no-store")
-    if path != "/health":
+    if path not in {"/health", "/health/ready"}:
         logger.info("%s %s -> %s (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
     request_id_ctx.reset(token)
     return response
@@ -123,6 +126,16 @@ async def handle_integrity_error(_request: Request, exc: IntegrityError):
     return JSONResponse(
         status_code=409,
         content={"detail": "A conflicting record or uniqueness rule prevented completing this request."},
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def handle_database_error(request: Request, exc: SQLAlchemyError):
+    rid = request_id_ctx.get("-")
+    logger.exception("Database error [req=%s] on %s %s: %s", rid, request.method, request.scope.get("path", ""), type(exc).__name__)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"Restaurant database service is temporarily unavailable (reference: {rid})."},
     )
 
 
@@ -150,6 +163,36 @@ def health():
     return {"status": "ok", "service": "dineflow-api", "version": "2.0.0"}
 
 
+@app.get("/health/ready", tags=["operations"])
+def health_ready():
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        active_restaurants = db.query(Restaurant).filter(Restaurant.is_active.is_(True)).count()
+        return JSONResponse(
+            status_code=200 if active_restaurants > 0 else 503,
+            content={
+                "status": "ready" if active_restaurants > 0 else "degraded",
+                "service": "dineflow-api",
+                "database": "connected",
+                "active_restaurants": active_restaurants,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Readiness check failed: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "not_ready",
+                "service": "dineflow-api",
+                "database": "unavailable",
+                "active_restaurants": 0,
+            },
+        )
+    finally:
+        db.close()
+
+
 @app.websocket("/ws/staff/{restaurant_id}")
 async def staff_websocket(
     websocket: WebSocket,
@@ -157,7 +200,7 @@ async def staff_websocket(
     ticket: str | None = Query(default=None),
 ):
     origin = websocket.headers.get("origin")
-    if origin and "*" not in settings.cors_origins and origin.rstrip("/") not in settings.cors_origins:
+    if origin and not settings.is_allowed_origin(origin):
         await websocket.close(code=1008)
         return
     if not ticket:
@@ -205,7 +248,7 @@ async def customer_websocket(
     ticket: str | None = Query(default=None),
 ):
     origin = websocket.headers.get("origin")
-    if origin and "*" not in settings.cors_origins and origin.rstrip("/") not in settings.cors_origins:
+    if origin and not settings.is_allowed_origin(origin):
         await websocket.close(code=1008)
         return
     if not ticket:

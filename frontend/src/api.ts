@@ -1,6 +1,51 @@
+import {
+  buildApiEndpointUrl,
+  buildWebSocketOrigin,
+  DEFAULT_RESTAURANT_SLUG,
+  resolveApiConfig,
+} from './config/apiConfig.ts'
 import type { AuthUser, DiningSession, MenuItem } from './types'
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api'
+export { DEFAULT_RESTAURANT_SLUG }
+
+export type ApiErrorKind = 'config' | 'network' | 'timeout' | 'http'
+
+export class ApiError extends Error {
+  readonly kind: ApiErrorKind
+  readonly status?: number
+  readonly retryable: boolean
+
+  constructor(message: string, kind: ApiErrorKind, status?: number, retryable = true) {
+    super(message)
+    this.name = 'ApiError'
+    this.kind = kind
+    this.status = status
+    this.retryable = retryable
+  }
+}
+
+export function formatRestaurantLoadError(err: unknown, slug: string): string {
+  if (err instanceof ApiError) {
+    if (err.kind === 'config') {
+      return 'Server connection is not configured yet for this live deployment. Please contact site support or configure VITE_API_BASE_URL.'
+    }
+    if (err.kind === 'network') {
+      return 'Unable to reach the restaurant server right now. Check your internet connection or verify that the live backend API is running and accessible.'
+    }
+    if (err.kind === 'timeout') {
+      return 'The restaurant server took too long to respond. Please check your connection and try again.'
+    }
+    if (err.status === 404) {
+      return `Restaurant '${slug}' could not be found or is inactive. Please verify your QR link.`
+    }
+    if (err.status && err.status >= 500) {
+      return `The restaurant backend or database returned an unexpected error (HTTP ${err.status}). Please try again shortly.`
+    }
+    return err.message
+  }
+  const msg = err instanceof Error ? err.message : ''
+  return msg || 'Please check your connection and try again.'
+}
 
 const AUTH_TOKEN_KEY = 'dineflow_token'
 const AUTH_USER_KEY = 'dineflow_user'
@@ -162,8 +207,15 @@ const inflightGetRequests = new Map<string, Promise<unknown>>()
 
 export async function api<T>(path: string, options: RequestInit = {}, authenticated = false): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('You appear to be offline. Please check your internet connection and retry.')
+    throw new ApiError('You appear to be offline. Please check your internet connection and retry.', 'network', undefined, true)
   }
+
+  const runtimeConfig = resolveApiConfig()
+  if (runtimeConfig.configError) {
+    throw new ApiError(runtimeConfig.configError, 'config', undefined, false)
+  }
+
+  const endpointUrl = buildApiEndpointUrl(path, runtimeConfig)
 
   const headers = new Headers(options.headers || {})
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
@@ -171,7 +223,7 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
   }
   if (authenticated) {
     const token = getToken()
-    if (!token) throw new Error('Your session has expired. Please sign in again.')
+    if (!token) throw new ApiError('Your session has expired. Please sign in again.', 'http', 401, false)
     headers.set('Authorization', `Bearer ${token}`)
   }
 
@@ -179,7 +231,7 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
   const canCoalesce = method === 'GET' && !options.signal
   const guestHdr = headers.get('X-Guest-Token') || ''
   const authKey = authenticated ? getToken().slice(-12) : 'anon'
-  const coalesceKey = `${method}:${authKey}:${guestHdr}:${path}`
+  const coalesceKey = `${method}:${authKey}:${guestHdr}:${endpointUrl}`
 
   if (canCoalesce) {
     const existing = inflightGetRequests.get(coalesceKey)
@@ -204,7 +256,7 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
       : null
 
     try {
-      const response = await fetch(`${API_BASE}${path}`, {
+      const response = await fetch(endpointUrl, {
         ...options,
         signal: timeoutController.signal,
         headers,
@@ -214,17 +266,37 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
       const payload = await response.json().catch(() => ({})) as { detail?: unknown; message?: unknown }
       if (!response.ok) {
         if (response.status === 401 && authenticated) clearAuth()
-        throw new Error(formatApiError(payload, response.status))
+        throw new ApiError(
+          formatApiError(payload, response.status),
+          'http',
+          response.status,
+          response.status >= 500 || response.status === 429,
+        )
       }
       return payload as T
     } catch (err) {
+      if (err instanceof ApiError) {
+        throw err
+      }
       if ((err as { name?: string })?.name === 'AbortError') {
         if (callerSignal?.aborted) {
           throw err
         }
-        throw new Error('Request timed out. Please check your connection and try again.')
+        throw new ApiError('Request timed out. Please check your connection and try again.', 'timeout', undefined, true)
       }
-      throw err
+      const rawMsg = err instanceof Error ? err.message : ''
+      if (
+        err instanceof TypeError
+        || /load failed|failed to fetch|networkerror|network request failed/i.test(rawMsg)
+      ) {
+        throw new ApiError(
+          'Unable to reach the restaurant server. Please check your internet connection and verify backend availability.',
+          'network',
+          undefined,
+          true,
+        )
+      }
+      throw new ApiError(rawMsg || 'Network connection failed.', 'network', undefined, true)
     } finally {
       if (timeoutId !== null && typeof window !== 'undefined') window.clearTimeout(timeoutId)
       if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort)
@@ -252,7 +324,9 @@ export function resolveMediaUrl(imageUrl?: string | null): string | null {
     return imageUrl
   }
   if (imageUrl.startsWith('/api/')) {
-    const resolved = new URL(API_BASE, window.location.origin)
+    const config = resolveApiConfig()
+    if (!config.apiBase) return imageUrl
+    const resolved = new URL(config.apiBase, typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173')
     return `${resolved.origin}${imageUrl}`
   }
   return imageUrl
@@ -261,28 +335,14 @@ export function resolveMediaUrl(imageUrl?: string | null): string | null {
 /** Fetch a short-lived, single-use ticket; never place the reusable JWT in a WebSocket URL. */
 export async function getStaffWebSocketUrl(restaurantId: number): Promise<string> {
   const result = await api<{ ticket: string }>('/auth/staff/ws-ticket', { method: 'POST' }, true)
-  const configuredBase = import.meta.env.VITE_WS_BASE_URL as string | undefined
-  let base = configuredBase
-  if (!base) {
-    const resolved = new URL(API_BASE, window.location.origin)
-    resolved.protocol = resolved.protocol === 'https:' ? 'wss:' : 'ws:'
-    resolved.pathname = resolved.pathname.replace(/\/api\/?$/, '')
-    base = resolved.toString().replace(/\/$/, '')
-  }
+  const base = buildWebSocketOrigin()
   return `${base}/ws/staff/${restaurantId}?ticket=${encodeURIComponent(result.ticket)}`
 }
 
 /** Fetch a short-lived single-use WebSocket ticket for customer LiveTrack & QuickAssist. */
 export async function getCustomerWebSocketUrl(sessionId: number): Promise<string> {
   const result = await api<{ ticket: string }>(`/customer/ws-ticket?session_id=${sessionId}`, { method: 'POST' }, true)
-  const configuredBase = import.meta.env.VITE_WS_BASE_URL as string | undefined
-  let base = configuredBase
-  if (!base) {
-    const resolved = new URL(API_BASE, window.location.origin)
-    resolved.protocol = resolved.protocol === 'https:' ? 'wss:' : 'ws:'
-    resolved.pathname = resolved.pathname.replace(/\/api\/?$/, '')
-    base = resolved.toString().replace(/\/$/, '')
-  }
+  const base = buildWebSocketOrigin()
   return `${base}/ws/customer/${sessionId}?ticket=${encodeURIComponent(result.ticket)}`
 }
 

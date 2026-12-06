@@ -2532,4 +2532,56 @@ def test_waiter_item_delivery_handover_and_table_session_close(client, staff_tok
     assert closed.json()["status"] == "CLOSED"
 
 
+def test_production_database_url_normalization_origin_regex_and_health_ready(client):
+    from app.config import normalize_database_url
+
+    assert normalize_database_url("postgres://user:pass@db.host:5432/dineflow") == (
+        "postgresql+psycopg://user:pass@db.host:5432/dineflow"
+    )
+    assert normalize_database_url("postgresql://user:pass@db.host:5432/dineflow") == (
+        "postgresql+psycopg://user:pass@db.host:5432/dineflow"
+    )
+    assert normalize_database_url("sqlite:///./dineflow.db") == "sqlite:///./dineflow.db"
+
+    with pytest.raises(ValueError, match="FRONTEND_ORIGIN_REGEX"):
+        Settings(
+            environment="production",
+            secret_key="x" * 64,
+            demo_otp_enabled=False,
+            auto_create_schema=False,
+            seed_demo_data=False,
+            frontend_origins="https://innova-hackathon-dine-flow.vercel.app",
+            frontend_origin_regex=".*",
+            allowed_hosts="api.dineflow.example",
+        )
+
+    prod = Settings(
+        environment="production",
+        secret_key="x" * 64,
+        database_url="postgres://user:pass@host:5432/dineflow",
+        demo_otp_enabled=False,
+        auto_create_schema=False,
+        seed_demo_data=False,
+        frontend_origins="https://innova-hackathon-dine-flow.vercel.app",
+        frontend_origin_regex=r"^https://innova-hackathon-dine-flow(-[a-z0-9-]+)?\.vercel\.app$",
+        allowed_hosts="dineflow-api.onrender.com",
+    )
+    assert prod.database_url == "postgresql+psycopg://user:pass@host:5432/dineflow"
+    assert prod.is_allowed_origin("https://innova-hackathon-dine-flow.vercel.app") is True
+    assert prod.is_allowed_origin("https://innova-hackathon-dine-flow-abc123.vercel.app") is True
+    assert prod.is_allowed_origin("https://evil.vercel.app") is False
+
+    live = client.get("/health")
+    assert live.status_code == 200
+    assert live.json()["status"] == "ok"
+
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200, ready.text
+    rdata = ready.json()
+    assert rdata["status"] == "ready"
+    assert rdata["database"] == "connected"
+    assert rdata["active_restaurants"] >= 1
+
+
+
 

@@ -7,7 +7,8 @@ import {
   ReceiptText, Search, Send, ShieldCheck, ShoppingBag, ShoppingCart, Sparkles, Square, Star, Volume2, X,
 } from 'lucide-react'
 import {
-  api, cartKey, clearAuth, clearCustomerState, distributeByWeightsPaise, distributeEqualPaise,
+  api, cartKey, clearAuth, clearCustomerState, DEFAULT_RESTAURANT_SLUG,
+  distributeByWeightsPaise, distributeEqualPaise, formatRestaurantLoadError,
   getOrCreateGuestToken, getSavedUser, getToken, loadCustomerState, loadGuestPrefsCache,
   money, rotateGuestToken, saveAuth, saveCustomerState, saveGuestPrefsCache,
 } from '../api'
@@ -117,7 +118,8 @@ function normalisePrefsShape(raw: CustomerVoicePreferences): CustomerVoicePrefer
 }
 
 export function CustomerExperience() {
-  const { slug = 'demo-cafe' } = useParams()
+  const { slug: routeSlug } = useParams()
+  const slug = (routeSlug || DEFAULT_RESTAURANT_SLUG).trim() || DEFAULT_RESTAURANT_SLUG
   const [showSplash, setShowSplash] = useState<boolean>(() => shouldShowInitialIntro())
   const [restaurant, setRestaurant] = useState<Restaurant | null>(null)
   const [loadingRestaurant, setLoadingRestaurant] = useState(true)
@@ -554,10 +556,11 @@ export function CustomerExperience() {
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     setLoadingRestaurant(true)
     setError('')
     if (!cachedVoiceCapabilities) {
-      void api<VoiceCapabilitiesResponse>('/public/voice/capabilities')
+      void api<VoiceCapabilitiesResponse>('/public/voice/capabilities', { signal: controller.signal })
         .then(caps => {
           cachedVoiceCapabilities = caps
           if (active) setVoiceCapabilities(caps)
@@ -565,7 +568,7 @@ export function CustomerExperience() {
         .catch(() => {})
     }
     void initMountRef.current.loadVoicePreferences()
-    api<Restaurant>(`/public/restaurants/${slug}`)
+    api<Restaurant>(`/public/restaurants/${encodeURIComponent(slug)}`, { signal: controller.signal })
       .then(async (rest) => {
         if (!active) return
         setRestaurant(rest)
@@ -589,7 +592,7 @@ export function CustomerExperience() {
           setPhase(restoredPhase)
 
           // Run session validation and single menu fetch concurrently without double menu loading
-          const billCheck = api<BillSummary>(`/customer/sessions/${savedSnapshot.session.id}/bill`, {}, true)
+          const billCheck = api<BillSummary>(`/customer/sessions/${savedSnapshot.session.id}/bill`, { signal: controller.signal }, true)
           const menuInit = restoredPhase === 'menu'
             ? initMountRef.current.fetchMenuForView(restoredView, true)
             : initMountRef.current.fetchMenuForView(undefined, true)
@@ -606,19 +609,23 @@ export function CustomerExperience() {
           void initMountRef.current.fetchMenuForView(undefined, true).catch(() => { /* Period banner optional */ })
         }
       })
-      .catch((e: Error) => {
-        if (active) setError(e.message)
+      .catch((e: unknown) => {
+        if ((e as { name?: string })?.name === 'AbortError') return
+        if (active) {
+          setError(formatRestaurantLoadError(e, slug))
+        }
       })
       .finally(() => {
         if (active) setLoadingRestaurant(false)
       })
     const refreshTimer = window.setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        void api<Restaurant>(`/public/restaurants/${slug}`).then(setRestaurant).catch(() => {})
+        void api<Restaurant>(`/public/restaurants/${encodeURIComponent(slug)}`).then(setRestaurant).catch(() => {})
       }
     }, 90_000)
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(refreshTimer)
     }
   }, [slug, restaurantReloadTick])
@@ -1216,9 +1223,17 @@ export function CustomerExperience() {
       {!restaurant && !loadingRestaurant && (
         <div className="page-shell">
           <div className="error-card">
-            <p>Restaurant could not be loaded. {error || 'Please check your connection and try again.'}</p>
-            <button type="button" className="primary-button" onClick={() => setRestaurantReloadTick(x => x + 1)}>
-              Retry connection
+            <p><strong>Restaurant could not be loaded.</strong></p>
+            <p>{error || 'Please check your connection and try again.'}</p>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={loadingRestaurant}
+              onClick={() => {
+                if (!loadingRestaurant) setRestaurantReloadTick(x => x + 1)
+              }}
+            >
+              {loadingRestaurant ? 'Retrying…' : 'Retry connection'}
             </button>
           </div>
         </div>

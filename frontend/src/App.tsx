@@ -1,5 +1,6 @@
 import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
+import { DEFAULT_RESTAURANT_SLUG } from './api'
 import { BrandMark } from './components/BrandMark'
 import { CustomerExperience } from './components/CustomerExperience'
 
@@ -18,7 +19,7 @@ function RouteLoadingFallback() {
 function App() {
   return (
     <Routes>
-      <Route path="/" element={<Navigate to="/r/demo-cafe" replace />} />
+      <Route path="/" element={<Navigate to={`/r/${DEFAULT_RESTAURANT_SLUG}`} replace />} />
       <Route path="/r/:slug" element={<CustomerExperience />} />
       <Route
         path="/staff/login"
@@ -36,7 +37,7 @@ function App() {
           </Suspense>
         )}
       />
-      <Route path="*" element={<Navigate to="/r/demo-cafe" replace />} />
+      <Route path="*" element={<Navigate to={`/r/${DEFAULT_RESTAURANT_SLUG}`} replace />} />
     </Routes>
   )
 }
