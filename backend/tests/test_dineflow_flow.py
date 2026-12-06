@@ -2582,6 +2582,71 @@ def test_production_database_url_normalization_origin_regex_and_health_ready(cli
     assert rdata["database"] == "connected"
     assert rdata["active_restaurants"] >= 1
 
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/health/ready").status_code == 200
+
+
+def test_vercel_serverless_readiness_guards(client, monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from unittest.mock import AsyncMock, patch
+    from app.realtime import CustomerWSTicketStore, WSTicketStore
+    from app.voice.providers import TextToSpeechService
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_URL", "dineflow-preview-123.vercel.app")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "innova-hackathon-dine-flow.vercel.app")
+
+    vercel_settings = Settings(
+        environment="production",
+        secret_key="y" * 64,
+        demo_otp_enabled=False,
+        auto_create_schema=False,
+        seed_demo_data=False,
+        frontend_origins="https://innova-hackathon-dine-flow.vercel.app",
+        allowed_hosts="innova-hackathon-dine-flow.vercel.app",
+    )
+    assert "https://dineflow-preview-123.vercel.app" in vercel_settings.cors_origins
+    assert "dineflow-preview-123.vercel.app" in vercel_settings.trusted_hosts
+
+    tts = TextToSpeechService(runtime_settings=Settings(voice_cache_dir="data/voice_cache"))
+    assert tts.cache_root == Path("/tmp/dineflow_voice_cache")
+
+    async def _verify_tickets() -> None:
+        # Cross-instance WS ticket verification works without shared process memory
+        issuer_staff = WSTicketStore()
+        verifier_staff = WSTicketStore()
+        staff_ticket = await issuer_staff.issue(staff_id=7, restaurant_id=1, role="WAITER")
+        verified_staff = await verifier_staff.consume(staff_ticket, restaurant_id=1)
+        assert verified_staff is not None and verified_staff.staff_id == 7
+        assert await verifier_staff.consume(staff_ticket, restaurant_id=1) is None
+
+        issuer_cust = CustomerWSTicketStore()
+        verifier_cust = CustomerWSTicketStore()
+        cust_ticket = await issuer_cust.issue(customer_id=9, session_id=12, restaurant_id=1)
+        verified_cust = await verifier_cust.consume(cust_ticket, session_id=12)
+        assert verified_cust is not None and verified_cust.customer_id == 9
+        assert await verifier_cust.consume(cust_ticket, session_id=12) is None
+
+    asyncio.run(_verify_tickets())
+
+    # Cold-instance /tmp miss recovers transparently via query-scoped re-synthesis
+    with patch("app.voice.providers.EdgeNeuralTTSAdapter.synthesize", new_callable=AsyncMock) as mock_synth:
+        mock_synth.return_value = (b"ID3" + b"\x00" * 240, "audio/mpeg", "mp3")
+        preview = client.get("/api/public/voice/preview?lang=en-IN&voice_profile=INDIAN_FEMALE")
+        assert preview.status_code == 200
+        audio_url = preview.json()["audio_url"]
+        assert "kind=preview" in audio_url
+        cache_key = audio_url.split("/tts-audio/")[1].split("?")[0]
+        from app.routers import voice as voice_router
+        cached = voice_router._tts_service.get_cached_audio_file(cache_key)
+        if cached:
+            cached[0].unlink(missing_ok=True)
+        recovered = client.get(audio_url)
+        assert recovered.status_code == 200
+        assert recovered.headers["content-type"].startswith("audio/mpeg")
+
+
 
 
 

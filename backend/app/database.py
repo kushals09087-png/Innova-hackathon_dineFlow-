@@ -1,3 +1,5 @@
+import os
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from .config import settings
@@ -20,13 +22,14 @@ if is_sqlite:
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.close()
 else:
+    is_serverless = bool(os.getenv("VERCEL"))
     engine = create_engine(
         settings.database_url,
         future=True,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
-        pool_recycle=1800,
+        pool_size=2 if is_serverless else 10,
+        max_overflow=3 if is_serverless else 20,
+        pool_recycle=300 if is_serverless else 1800,
         connect_args={"connect_timeout": 5},
     )
 

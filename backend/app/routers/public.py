@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 
@@ -36,7 +37,15 @@ from ..voice.registry import LanguageCapabilityRegistry
 from ..voice.translator import localize_verified_description, translate_term
 
 router = APIRouter(prefix="/public", tags=["public restaurant and menu"])
-UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads" / "menu"
+UPLOAD_ROOT = (
+    Path(os.environ["UPLOAD_DIR"]).resolve()
+    if os.environ.get("UPLOAD_DIR")
+    else (
+        Path("/tmp/dineflow_uploads/menu")
+        if os.environ.get("VERCEL")
+        else Path(__file__).resolve().parents[2] / "uploads" / "menu"
+    )
+)
 _SAFE_MEDIA_RE = re.compile(r"^[a-f0-9]{32}\.(jpg|png|webp)$")
 _SAFE_GUEST_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 _MEDIA_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}

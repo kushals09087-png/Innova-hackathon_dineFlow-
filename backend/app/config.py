@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 
 from pydantic import Field, field_validator, model_validator
@@ -16,6 +17,20 @@ _OVERLY_PERMISSIVE_ORIGIN_PATTERNS = {
     "https://.*",
     "^https://.*$",
 }
+
+
+def _vercel_runtime_hosts() -> list[str]:
+    if not os.getenv("VERCEL"):
+        return []
+    hosts: list[str] = []
+    for var in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        raw = os.getenv(var, "").strip()
+        if not raw:
+            continue
+        cleaned = raw.removeprefix("https://").removeprefix("http://").split("/")[0].strip()
+        if cleaned and cleaned not in hosts:
+            hosts.append(cleaned)
+    return hosts
 
 
 def normalize_database_url(raw_url: str) -> str:
@@ -68,7 +83,13 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        return [origin.strip().rstrip("/") for origin in self.frontend_origins.split(",") if origin.strip()]
+        origins = [origin.strip().rstrip("/") for origin in self.frontend_origins.split(",") if origin.strip()]
+        if "*" not in origins:
+            for host in _vercel_runtime_hosts():
+                origin = f"https://{host}"
+                if origin not in origins:
+                    origins.append(origin)
+        return origins
 
     @property
     def cors_origin_regex(self) -> str | None:
@@ -77,7 +98,12 @@ class Settings(BaseSettings):
 
     @property
     def trusted_hosts(self) -> list[str]:
-        return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
+        hosts = [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
+        if "*" not in hosts:
+            for host in _vercel_runtime_hosts():
+                if host not in hosts:
+                    hosts.append(host)
+        return hosts
 
     def is_allowed_origin(self, origin: str | None) -> bool:
         if not origin:

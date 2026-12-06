@@ -1,0 +1,15 @@
+.git
+.env
+.env.*.local
+DineFlow_Full_Project_Complete.zip
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/*.db*
+backend/data
+backend/uploads
+backend/tests
+docs

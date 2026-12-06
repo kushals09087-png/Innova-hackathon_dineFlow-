@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import os
 import re
 import subprocess
 import tempfile
@@ -317,8 +318,14 @@ class TextToSpeechService:
     ) -> None:
         self.settings = runtime_settings
         self.registry = registry or LanguageCapabilityRegistry(runtime_settings)
-        backend_root = Path(__file__).resolve().parents[2]
-        self.cache_root = (backend_root / runtime_settings.voice_cache_dir).resolve()
+        configured_dir = Path(runtime_settings.voice_cache_dir)
+        if configured_dir.is_absolute():
+            self.cache_root = configured_dir.resolve()
+        elif os.environ.get("VERCEL"):
+            self.cache_root = Path("/tmp/dineflow_voice_cache")
+        else:
+            backend_root = Path(__file__).resolve().parents[2]
+            self.cache_root = (backend_root / configured_dir).resolve()
 
     def get_cached_audio_file(self, cache_key: str) -> tuple[Path, str] | None:
         if not _SAFE_CACHE_KEY_RE.fullmatch(cache_key):

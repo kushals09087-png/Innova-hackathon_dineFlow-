@@ -114,7 +114,7 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
     if path.startswith(("/api/auth", "/api/customer", "/api/staff", "/api/manager", "/api/billing")):
         response.headers.setdefault("Cache-Control", "no-store")
-    if path not in {"/health", "/health/ready"}:
+    if path not in {"/health", "/health/ready", "/api/health", "/api/health/ready"}:
         logger.info("%s %s -> %s (%.1f ms)", request.method, path, response.status_code, elapsed_ms)
     request_id_ctx.reset(token)
     return response
@@ -159,11 +159,13 @@ app.include_router(manager.router, prefix="/api")
 
 
 @app.get("/health", tags=["operations"])
+@app.get("/api/health", tags=["operations"])
 def health():
     return {"status": "ok", "service": "dineflow-api", "version": "2.0.0"}
 
 
 @app.get("/health/ready", tags=["operations"])
+@app.get("/api/health/ready", tags=["operations"])
 def health_ready():
     db = SessionLocal()
     try:

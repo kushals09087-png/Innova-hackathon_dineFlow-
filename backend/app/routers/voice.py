@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -79,7 +80,10 @@ async def preview_voice_sample(
             voice_profile=resolved_profile,
             speed=speed,
         )
-        audio_url = f"/api/public/voice/tts-audio/{synth.cache_key}"
+        audio_url = (
+            f"/api/public/voice/tts-audio/{synth.cache_key}"
+            f"?kind=preview&lang={quote(spec.code)}&vp={quote(resolved_profile)}&speed={speed:.2f}"
+        )
         tts_mode = "cloud_audio"
         tts_provider = synth.provider
     except SpeechProviderUnavailableError as exc:
@@ -205,7 +209,13 @@ async def get_dish_narration(
             voice_profile=script.voice_profile,
             speed=speed,
         )
-        audio_url = f"/api/public/voice/tts-audio/{synth.cache_key}"
+        variant_part = f"&variant_id={script.variant_id}" if script.variant_id else ""
+        audio_url = (
+            f"/api/public/voice/tts-audio/{synth.cache_key}"
+            f"?kind=item&slug={quote(slug)}&item_id={item.id}"
+            f"&lang={quote(script.language_code)}&vp={quote(script.voice_profile)}"
+            f"&speed={speed:.2f}{variant_part}"
+        )
         tts_mode = "cloud_audio"
         tts_provider = synth.provider
     except SpeechProviderUnavailableError as exc:
@@ -245,16 +255,86 @@ async def get_dish_narration(
 
 
 @router.get("/voice/tts-audio/{cache_key}")
-def get_cached_narration_audio(cache_key: str):
+async def get_cached_narration_audio(
+    cache_key: str,
+    kind: str | None = Query(default=None, max_length=16),
+    slug: str | None = Query(default=None, max_length=120),
+    item_id: int | None = Query(default=None, gt=0),
+    lang: str = Query(default="en-IN", max_length=16),
+    vp: str = Query(default="INDIAN_FEMALE", max_length=40),
+    speed: float = Query(default=1.0, ge=0.75, le=1.35),
+    variant_id: int | None = Query(default=None, gt=0),
+    db: Session = Depends(get_db),
+):
     cached = _tts_service.get_cached_audio_file(cache_key)
-    if cached is None:
-        raise HTTPException(status_code=404, detail="Cached narration audio not found")
-    target, media_type = cached
-    return FileResponse(
-        path=target,
-        media_type=media_type,
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
-    )
+    if cached is not None:
+        target, media_type = cached
+        return FileResponse(
+            path=target,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    # Serverless multi-instance fallback: re-synthesize if another Fluid instance populated the key.
+    try:
+        if kind == "preview":
+            spec = _registry.get_spec(lang)
+            resolved_profile, _, _ = _registry.resolve_voice_profile(spec.code, vp)
+            sample_text = get_voice_preview_text(spec.code)
+            sample_hash = hashlib.sha256(f"preview:{spec.code}:{sample_text}".encode("utf-8")).hexdigest()
+            synth = await _tts_service.synthesize_text(
+                restaurant_id=0,
+                menu_item_id=0,
+                text=sample_text,
+                language_code=spec.code,
+                content_hash=sample_hash,
+                voice_profile=resolved_profile,
+                speed=speed,
+            )
+            if synth.cache_key == cache_key:
+                return FileResponse(
+                    path=synth.audio_path,
+                    media_type=synth.media_type,
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"},
+                )
+        elif kind == "item" and slug and item_id:
+            restaurant = db.query(Restaurant).filter(
+                Restaurant.slug == slug, Restaurant.is_active.is_(True)
+            ).first()
+            item = (
+                db.query(MenuItem)
+                .options(selectinload(MenuItem.variants))
+                .filter_by(id=item_id, restaurant_id=restaurant.id, is_archived=False)
+                .first()
+                if restaurant
+                else None
+            )
+            if restaurant and item:
+                script = _narration_service.build_narration(
+                    item,
+                    requested_lang=lang,
+                    requested_voice_profile=vp,
+                    variant_id=variant_id,
+                )
+                synth = await _tts_service.synthesize_text(
+                    restaurant_id=restaurant.id,
+                    menu_item_id=item.id,
+                    text=script.transcript,
+                    language_code=script.language_code,
+                    content_hash=script.content_hash,
+                    voice_profile=script.voice_profile,
+                    speed=speed,
+                )
+                if synth.cache_key == cache_key:
+                    return FileResponse(
+                        path=synth.audio_path,
+                        media_type=synth.media_type,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+                    )
+    except SpeechProviderUnavailableError:
+        pass
+
+    raise HTTPException(status_code=404, detail="Cached narration audio not found")
 
 
 @router.post("/voice/stt")

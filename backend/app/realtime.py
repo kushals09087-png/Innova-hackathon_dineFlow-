@@ -1,13 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
+import json
 import secrets
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 
 from fastapi import WebSocket
+
+from .config import settings
+
+
+def _sign_ws_payload(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(settings.secret_key.encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"dfws.{body}.{sig}"
+
+
+def _verify_ws_payload(token: str) -> dict | None:
+    if not token or not token.startswith("dfws."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, body, sig = parts
+    expected = hmac.new(settings.secret_key.encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    padding = "=" * (-len(body) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(f"{body}{padding}").decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or float(payload.get("exp", 0)) < time.time():
+        return None
+    return payload
 
 
 @dataclass(frozen=True)
@@ -27,82 +59,97 @@ class CustomerWSTicket:
 
 
 class WSTicketStore:
-    """One-use, 30-second WebSocket tickets; avoids putting reusable JWTs in URLs."""
+    """Short-lived, signed, anti-replay WebSocket tickets safe across serverless instances."""
 
     def __init__(self, ttl_seconds: int = 30) -> None:
         self.ttl_seconds = ttl_seconds
-        self._tickets: dict[str, WSTicket] = {}
+        self._spent: dict[str, float] = {}
         self._lock = asyncio.Lock()
 
     async def issue(self, staff_id: int, restaurant_id: int, role: str) -> str:
-        raw = secrets.token_urlsafe(32)
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        async with self._lock:
-            self._purge()
-            self._tickets[digest] = WSTicket(
-                staff_id, restaurant_id, role, time.monotonic() + self.ttl_seconds
-            )
-        return raw
+        exp = time.time() + self.ttl_seconds
+        payload = {
+            "t": "staff",
+            "sid": int(staff_id),
+            "rid": int(restaurant_id),
+            "r": str(role),
+            "exp": exp,
+            "jti": secrets.token_urlsafe(16),
+        }
+        return _sign_ws_payload(payload)
 
     async def consume(self, raw: str, restaurant_id: int) -> WSTicket | None:
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        async with self._lock:
-            ticket = self._tickets.pop(digest, None)
-            self._purge()
-        if (
-            not ticket
-            or ticket.expires_at < time.monotonic()
-            or ticket.restaurant_id != restaurant_id
-        ):
+        payload = _verify_ws_payload(raw)
+        if not payload or payload.get("t") != "staff" or int(payload.get("rid", -1)) != restaurant_id:
             return None
-        return ticket
+        jti = str(payload.get("jti") or "")
+        exp = float(payload.get("exp", 0))
+        if not jti:
+            return None
+        async with self._lock:
+            self._purge()
+            if jti in self._spent:
+                return None
+            self._spent[jti] = exp
+        return WSTicket(
+            staff_id=int(payload["sid"]),
+            restaurant_id=int(payload["rid"]),
+            role=str(payload["r"]),
+            expires_at=exp,
+        )
 
     def _purge(self) -> None:
-        now = time.monotonic()
-        expired = [key for key, ticket in self._tickets.items() if ticket.expires_at < now]
+        now = time.time()
+        expired = [key for key, exp in self._spent.items() if exp < now]
         for key in expired:
-            self._tickets.pop(key, None)
+            self._spent.pop(key, None)
 
 
 class CustomerWSTicketStore:
-    """One-use, 30-second WebSocket tickets scoped to a customer's dining session."""
+    """Short-lived, signed, anti-replay WebSocket tickets scoped to a customer dining session."""
 
     def __init__(self, ttl_seconds: int = 30) -> None:
         self.ttl_seconds = ttl_seconds
-        self._tickets: dict[str, CustomerWSTicket] = {}
+        self._spent: dict[str, float] = {}
         self._lock = asyncio.Lock()
 
     async def issue(self, customer_id: int, session_id: int, restaurant_id: int) -> str:
-        raw = secrets.token_urlsafe(32)
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        async with self._lock:
-            self._purge()
-            self._tickets[digest] = CustomerWSTicket(
-                customer_id=customer_id,
-                session_id=session_id,
-                restaurant_id=restaurant_id,
-                expires_at=time.monotonic() + self.ttl_seconds,
-            )
-        return raw
+        exp = time.time() + self.ttl_seconds
+        payload = {
+            "t": "cust",
+            "cid": int(customer_id),
+            "sid": int(session_id),
+            "rid": int(restaurant_id),
+            "exp": exp,
+            "jti": secrets.token_urlsafe(16),
+        }
+        return _sign_ws_payload(payload)
 
     async def consume(self, raw: str, session_id: int) -> CustomerWSTicket | None:
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        async with self._lock:
-            ticket = self._tickets.pop(digest, None)
-            self._purge()
-        if (
-            not ticket
-            or ticket.expires_at < time.monotonic()
-            or ticket.session_id != session_id
-        ):
+        payload = _verify_ws_payload(raw)
+        if not payload or payload.get("t") != "cust" or int(payload.get("sid", -1)) != session_id:
             return None
-        return ticket
+        jti = str(payload.get("jti") or "")
+        exp = float(payload.get("exp", 0))
+        if not jti:
+            return None
+        async with self._lock:
+            self._purge()
+            if jti in self._spent:
+                return None
+            self._spent[jti] = exp
+        return CustomerWSTicket(
+            customer_id=int(payload["cid"]),
+            session_id=int(payload["sid"]),
+            restaurant_id=int(payload["rid"]),
+            expires_at=exp,
+        )
 
     def _purge(self) -> None:
-        now = time.monotonic()
-        expired = [key for key, ticket in self._tickets.items() if ticket.expires_at < now]
+        now = time.time()
+        expired = [key for key, exp in self._spent.items() if exp < now]
         for key in expired:
-            self._tickets.pop(key, None)
+            self._spent.pop(key, None)
 
 
 class StaffConnectionManager:
