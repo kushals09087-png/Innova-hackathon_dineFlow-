@@ -3,14 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
 from ..dependencies import Actor, require_roles
 from ..meal_periods import parse_meal_periods_json, resolve_menu_window
+from ..response_cache import bump_restaurant_menu_version
 from ..models import (
     Customer,
     CustomerOrder,
@@ -28,10 +31,22 @@ from ..models import (
     StaffUser,
 )
 from ..money import compute_tax_breakdown
-from ..realtime import staff_hub
-from ..schemas import FoodReviewCreateIn, OrderCreateIn, ServiceRequestIn, SessionCreateIn, SessionOut
+from ..rate_limit import client_ip, rate_limiter
+from ..realtime import customer_hub, customer_ws_tickets, staff_hub
+from ..schemas import (
+    CustomerVoicePreferencesOut,
+    CustomerVoicePreferencesUpdateIn,
+    FoodReviewCreateIn,
+    OrderCreateIn,
+    ServiceRequestIn,
+    SessionCreateIn,
+    SessionOut,
+)
+from ..table_utils import resolve_restaurant_table
+from ..voice.preferences import VoicePreferenceService
 
 router = APIRouter(prefix="/customer", tags=["customer"])
+_voice_prefs = VoicePreferenceService()
 _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,64}$")
 
 
@@ -42,19 +57,21 @@ def _table_number(db: Session, table_id: int) -> str:
 
 @router.post("/sessions", response_model=SessionOut)
 def open_or_join_session(
+    request: Request,
     payload: SessionCreateIn,
     actor: Actor = Depends(require_roles("CUSTOMER")),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"session-open:{actor.subject_id}:{client_ip(request)}", limit=30, window_seconds=60)
     restaurant = db.query(Restaurant).filter_by(slug=payload.restaurant_slug, is_active=True).first()
     if not restaurant:
         raise HTTPException(status_code=404, detail="Restaurant not found")
-    table_number = payload.table_number.strip().upper()
-    table = db.query(DiningTable).filter_by(
-        restaurant_id=restaurant.id, table_number=table_number, is_active=True
-    ).first()
+    table = resolve_restaurant_table(db, restaurant.id, payload.table_number)
     if not table:
-        raise HTTPException(status_code=404, detail="This table number is not active for the selected restaurant")
+        raise HTTPException(
+            status_code=404,
+            detail="Table number not found. Please check the number with your restaurant staff.",
+        )
 
     session = (
         db.query(DiningSession)
@@ -106,11 +123,13 @@ def open_or_join_session(
 
 @router.post("/orders")
 async def create_order(
+    request: Request,
     payload: OrderCreateIn,
     actor: Actor = Depends(require_roles("CUSTOMER")),
     db: Session = Depends(get_db),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    rate_limiter.check(f"order-create:{actor.subject_id}:{client_ip(request)}", limit=25, window_seconds=60)
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
         if not _IDEMPOTENCY_RE.fullmatch(idempotency_key):
@@ -284,13 +303,41 @@ async def create_order(
         {"type": "ORDER_PLACED", "order_id": order.id, "table_number": table_number},
         roles={"KITCHEN", "WAITER", "MANAGER", "CASHIER"},
     )
+    await customer_hub.broadcast(
+        session.id,
+        {
+            "type": "ORDER_PLACED",
+            "order_id": order.id,
+            "order_status": order.status,
+            "table_number": table_number,
+        },
+    )
     return {
         "id": order.id,
         "status": order.status,
         "table_number": table_number,
         "total_paise": order.total_paise,
+        "created_at": order.created_at,
         "message": "Order sent to kitchen",
     }
+
+
+@router.post("/ws-ticket")
+async def create_customer_ws_ticket(
+    session_id: int = Query(gt=0),
+    actor: Actor = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    session = db.query(DiningSession).filter_by(id=session_id, status="OPEN").first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Dining session is not active")
+    participant = db.query(SessionParticipant).filter_by(
+        session_id=session.id, customer_id=actor.subject_id
+    ).first()
+    if not participant:
+        raise HTTPException(status_code=403, detail="You are not part of this table session")
+    ticket = await customer_ws_tickets.issue(actor.subject_id, session.id, session.restaurant_id)
+    return {"ticket": ticket, "expires_in": 30}
 
 
 @router.get("/sessions/{session_id}/orders")
@@ -325,6 +372,12 @@ def list_session_orders(
             "customer_note": order.customer_note,
             "created_at": order.created_at,
             "updated_at": order.updated_at,
+            "accepted_at": order.accepted_at,
+            "preparing_at": order.preparing_at,
+            "ready_at": order.ready_at,
+            "served_at": order.served_at,
+            "completed_at": order.completed_at,
+            "cancelled_at": order.cancelled_at,
             "items": [
                 {
                     "id": item.id,
@@ -338,6 +391,10 @@ def list_session_orders(
                     "line_total_paise": item.line_total_paise,
                     "note": item.note,
                     "status": item.status,
+                    "accepted_at": item.accepted_at,
+                    "preparing_at": item.preparing_at,
+                    "ready_at": item.ready_at,
+                    "completed_at": item.completed_at,
                 }
                 for item in order.items
             ],
@@ -349,9 +406,11 @@ def list_session_orders(
 @router.post("/service-requests")
 async def create_service_request(
     payload: ServiceRequestIn,
+    http_request: Request,
     actor: Actor = Depends(require_roles("CUSTOMER")),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"service-req:{actor.subject_id}:{client_ip(http_request)}", limit=40, window_seconds=120)
     session = db.query(DiningSession).filter_by(id=payload.session_id, status="OPEN").first()
     if not session:
         raise HTTPException(status_code=404, detail="Dining session is not active")
@@ -365,12 +424,21 @@ async def create_service_request(
         ServiceRequest.session_id == session.id,
         ServiceRequest.customer_id == actor.subject_id,
         ServiceRequest.request_type == payload.request_type,
-        ServiceRequest.status.in_(["PENDING", "ACCEPTED"]),
+        ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]),
     ).first()
     if existing:
-        return {"id": existing.id, "status": existing.status, "message": "Your request is already being handled"}
+        waiter = db.get(StaffUser, existing.assigned_waiter_id) if existing.assigned_waiter_id else None
+        return {
+            "id": existing.id,
+            "status": existing.status,
+            "request_type": existing.request_type,
+            "assigned_waiter": waiter.name if waiter else None,
+            "created_at": existing.created_at,
+            "already_open": True,
+            "message": "Your request is already being handled",
+        }
 
-    request = ServiceRequest(
+    request_row = ServiceRequest(
         restaurant_id=session.restaurant_id,
         table_id=session.table_id,
         session_id=session.id,
@@ -379,7 +447,7 @@ async def create_service_request(
         note=payload.note.strip(),
         status="PENDING",
     )
-    db.add(request)
+    db.add(request_row)
     try:
         db.commit()
     except IntegrityError:
@@ -388,13 +456,19 @@ async def create_service_request(
             ServiceRequest.session_id == session.id,
             ServiceRequest.customer_id == actor.subject_id,
             ServiceRequest.request_type == payload.request_type,
-            ServiceRequest.status.in_(["PENDING", "ACCEPTED"]),
+            ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]),
         ).first()
         if existing:
-            return {"id": existing.id, "status": existing.status, "message": "Your request is already being handled"}
+            return {
+                "id": existing.id,
+                "status": existing.status,
+                "request_type": existing.request_type,
+                "already_open": True,
+                "message": "Your request is already being handled",
+            }
         raise HTTPException(status_code=409, detail="Could not create the service request. Please retry")
 
-    db.refresh(request)
+    db.refresh(request_row)
     table_number = _table_number(db, session.table_id)
     on_duty_count = db.query(StaffUser).filter_by(
         restaurant_id=session.restaurant_id,
@@ -407,19 +481,79 @@ async def create_service_request(
         session.restaurant_id,
         {
             "type": "WAITER_CALL",
-            "request_id": request.id,
+            "request_id": request_row.id,
             "table_number": table_number,
-            "request_type": request.request_type,
-            "status": request.status,
+            "request_type": request_row.request_type,
+            "status": request_row.status,
         },
         roles=target_roles,
+    )
+    await customer_hub.broadcast(
+        session.id,
+        {
+            "type": "SERVICE_REQUEST_UPDATED",
+            "request_id": request_row.id,
+            "request_type": request_row.request_type,
+            "status": request_row.status,
+        },
     )
     message = (
         "All on-duty waiters have been notified"
         if on_duty_count
         else "No waiters are currently on duty; the manager and cashier have been notified"
     )
-    return {"id": request.id, "status": request.status, "message": message}
+    return {
+        "id": request_row.id,
+        "status": request_row.status,
+        "request_type": request_row.request_type,
+        "assigned_waiter": None,
+        "created_at": request_row.created_at,
+        "already_open": False,
+        "message": message,
+    }
+
+
+@router.get("/sessions/{session_id}/service-requests")
+def list_session_service_requests(
+    session_id: int,
+    actor: Actor = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    session = db.get(DiningSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Dining session not found")
+    participant = db.query(SessionParticipant).filter_by(
+        session_id=session.id, customer_id=actor.subject_id
+    ).first()
+    if not participant:
+        raise HTTPException(status_code=403, detail="You are not part of this table session")
+    rows = (
+        db.query(ServiceRequest, StaffUser.name.label("waiter_name"))
+        .outerjoin(StaffUser, StaffUser.id == ServiceRequest.assigned_waiter_id)
+        .filter(
+            ServiceRequest.session_id == session.id,
+            ServiceRequest.customer_id == actor.subject_id,
+        )
+        .order_by(ServiceRequest.created_at.desc())
+        .limit(30)
+        .all()
+    )
+    table_number = _table_number(db, session.table_id)
+    return [
+        {
+            "id": req.id,
+            "table_number": table_number,
+            "request_type": req.request_type,
+            "note": req.note,
+            "status": req.status,
+            "assigned_waiter": waiter_name,
+            "created_at": req.created_at,
+            "accepted_at": req.accepted_at,
+            "in_progress_at": req.in_progress_at,
+            "completed_at": req.completed_at,
+        }
+        for req, waiter_name in rows
+    ]
 
 
 @router.get("/service-requests/{request_id}")
@@ -436,12 +570,19 @@ def get_service_request_status(
     ).first()
     if not participant:
         raise HTTPException(status_code=403, detail="You are not part of this table session")
+    if request.customer_id != actor.subject_id:
+        raise HTTPException(status_code=403, detail="You can only view status for your own assistance request")
     waiter = db.get(StaffUser, request.assigned_waiter_id) if request.assigned_waiter_id else None
     return {
         "id": request.id,
         "status": request.status,
         "assigned_waiter": waiter.name if waiter else None,
         "request_type": request.request_type,
+        "note": request.note,
+        "created_at": request.created_at,
+        "accepted_at": request.accepted_at,
+        "in_progress_at": request.in_progress_at,
+        "completed_at": request.completed_at,
     }
 
 
@@ -497,6 +638,7 @@ def get_session_bill(
     table = db.get(DiningTable, session.table_id)
     session_invoices = (
         db.query(Invoice)
+        .options(selectinload(Invoice.items))
         .filter(Invoice.session_id == session.id, Invoice.payment_status != "VOID")
         .order_by(Invoice.created_at.desc())
         .all()
@@ -557,10 +699,12 @@ def get_session_bill(
 
 @router.post("/reviews")
 def create_food_review(
+    request: Request,
     payload: FoodReviewCreateIn,
     actor: Actor = Depends(require_roles("CUSTOMER")),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"food-review:{actor.subject_id}:{client_ip(request)}", limit=20, window_seconds=60)
     item = (
         db.query(MenuItem)
         .join(Restaurant, Restaurant.id == MenuItem.restaurant_id)
@@ -601,16 +745,23 @@ def create_food_review(
         is_visible=True,
     )
     db.add(review)
-    old_count = max(0, int(item.review_count or 0))
-    old_average_hundredths = max(0, int(item.average_rating or 0))
-    new_count = old_count + 1
-    item.average_rating = round((old_average_hundredths * old_count + payload.rating * 100) / new_count)
-    item.review_count = new_count
+    db.flush()
+    agg = (
+        db.query(func.count(FoodReview.id), func.coalesce(func.sum(FoodReview.rating), 0))
+        .filter(FoodReview.menu_item_id == item.id, FoodReview.is_visible.is_(True))
+        .one()
+    )
+    total_reviews = int(agg[0] or 0)
+    total_stars = int(agg[1] or 0)
+    item.review_count = total_reviews
+    item.average_rating = round((total_stars * 100) / total_reviews) if total_reviews else 0
+    item.updated_at = datetime.now(timezone.utc)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="This order item has already been reviewed")
+    bump_restaurant_menu_version(item.restaurant_id)
     db.refresh(review)
     return {
         "id": review.id,
@@ -620,3 +771,26 @@ def create_food_review(
         "average_rating": item.average_rating / 100,
         "review_count": item.review_count,
     }
+
+
+@router.get("/voice-preferences", response_model=CustomerVoicePreferencesOut)
+def get_customer_voice_preferences(
+    actor: Actor = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    customer = db.get(Customer, actor.subject_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer account not found")
+    return _voice_prefs.serialize(customer)
+
+
+@router.put("/voice-preferences", response_model=CustomerVoicePreferencesOut)
+def update_customer_voice_preferences(
+    payload: CustomerVoicePreferencesUpdateIn,
+    actor: Actor = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    customer = db.get(Customer, actor.subject_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer account not found")
+    return _voice_prefs.update(db, customer, payload)

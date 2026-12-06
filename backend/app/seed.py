@@ -9,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .catalog_data import LEGACY_SUPERSEDED_NAMES, MenuItemSpec, OFFICIAL_CATEGORIES_SPEC, OFFICIAL_MENU_CATALOG
+from .catalog_knowledge import get_dish_knowledge
 from .database import Base, SessionLocal, engine
 from .db_upgrade import ensure_additive_columns
 from .meal_periods import DEFAULT_MEAL_PERIODS, LEGACY_DEFAULT_BOUNDS, ensure_restaurant_meal_periods
@@ -75,6 +76,7 @@ class SeedReport:
 
 
 def _apply_spec_to_item(item: MenuItem, spec: MenuItemSpec, category_id: int) -> int:
+    knowledge = get_dish_knowledge(spec.slug)
     item.category_id = category_id
     item.slug = spec.slug
     item.name = spec.name
@@ -92,6 +94,21 @@ def _apply_spec_to_item(item: MenuItem, spec: MenuItemSpec, category_id: int) ->
     item.meal_periods = json.dumps(list(spec.meal_periods))
     item.is_all_day = spec.is_all_day
 
+    if knowledge:
+        item.ingredients = json.dumps(list(knowledge.ingredients))
+        item.allergens = json.dumps(list(knowledge.allergens))
+        item.preparation_method = knowledge.preparation_method
+        item.speciality = knowledge.speciality
+        item.accompaniments = json.dumps(list(knowledge.accompaniments))
+        item.serving_information = knowledge.serving_information
+        item.nutrition_information = knowledge.nutrition_information
+        item.ingredients_verified = knowledge.ingredients_verified
+        item.info_audit_status = knowledge.info_audit_status if item.image_url else (
+            "MANAGER_REVIEW_REQUIRED" if knowledge.info_audit_status == "MANAGER_REVIEW_REQUIRED" else "MISSING_IMAGE"
+        )
+        item.audit_notes = knowledge.audit_notes
+        item.description_version = max(1, int(getattr(item, "description_version", 1) or 1))
+
     item.variants.clear()
     for idx, var in enumerate(spec.variants):
         item.variants.append(
@@ -104,6 +121,74 @@ def _apply_spec_to_item(item: MenuItem, spec: MenuItemSpec, category_id: int) ->
             )
         )
     return len(spec.variants)
+
+
+def _hydrate_missing_knowledge(item: MenuItem, spec: MenuItemSpec) -> None:
+    """Safely fill empty legacy knowledge fields and missing variant options without altering manager edits."""
+    knowledge = get_dish_knowledge(spec.slug)
+    changed = False
+    if not (item.description or "").strip() and spec.description:
+        item.description = spec.description
+        changed = True
+    if (item.spice_profile or "").strip().lower() in {"", "not specified"} and spec.spice_profile and spec.spice_profile != "Not specified":
+        item.spice_profile = spec.spice_profile
+        changed = True
+    if not item.image_url and spec.image_url:
+        resolved_img = _resolve_verified_image_url(spec.image_url)
+        if resolved_img:
+            item.image_url = resolved_img
+            changed = True
+    if knowledge:
+        if (item.ingredients or "[]") == "[]" and knowledge.ingredients:
+            item.ingredients = json.dumps(list(knowledge.ingredients))
+            item.ingredients_verified = knowledge.ingredients_verified
+            changed = True
+        if (item.allergens or "[]") == "[]" and knowledge.allergens:
+            item.allergens = json.dumps(list(knowledge.allergens))
+            changed = True
+        if not (item.preparation_method or "").strip() and knowledge.preparation_method:
+            item.preparation_method = knowledge.preparation_method
+            changed = True
+        if not (item.speciality or "").strip() and knowledge.speciality:
+            item.speciality = knowledge.speciality
+            changed = True
+        if (item.accompaniments or "[]") == "[]" and knowledge.accompaniments:
+            item.accompaniments = json.dumps(list(knowledge.accompaniments))
+            changed = True
+        if not (item.serving_information or "").strip() and knowledge.serving_information:
+            item.serving_information = knowledge.serving_information
+            changed = True
+        if not (item.nutrition_information or "").strip() and knowledge.nutrition_information:
+            item.nutrition_information = knowledge.nutrition_information
+            changed = True
+        target_status = knowledge.info_audit_status
+        if not item.image_url and target_status == "COMPLETE":
+            target_status = "MISSING_IMAGE"
+        if (item.info_audit_status or "COMPLETE") != target_status and (
+            not item.ingredients_verified or item.info_audit_status == "MISSING_IMAGE"
+        ):
+            item.info_audit_status = target_status
+            if not (item.audit_notes or "").strip() or (item.audit_notes or "").startswith("Awaiting dish"):
+                item.audit_notes = knowledge.audit_notes
+            changed = True
+        elif not item.image_url and (item.info_audit_status or "COMPLETE") == "COMPLETE":
+            item.info_audit_status = "MISSING_IMAGE"
+            item.audit_notes = knowledge.audit_notes or "Awaiting dish photograph upload."
+            changed = True
+    if not item.variants and spec.variants:
+        for idx, var in enumerate(spec.variants):
+            item.variants.append(
+                MenuItemVariant(
+                    label=var.label,
+                    price_paise=var.price_paise,
+                    is_default=var.is_default,
+                    is_available=True,
+                    display_order=idx,
+                )
+            )
+        changed = True
+    if changed:
+        item.description_version = (item.description_version or 1) + 1
 
 
 def _upgrade_legacy_default_schedule(db: Session, restaurant_id: int) -> int:
@@ -214,9 +299,14 @@ def seed_demo(db: Session, *, dry_run: bool = False, overwrite_existing: bool = 
         categories[cat_name] = cat
 
     # Retire superseded legacy demo items cleanly without breaking any historical orders/reviews.
+    official_slugs = {spec.slug for spec in OFFICIAL_MENU_CATALOG}
+    existing_items = db.query(MenuItem).filter_by(restaurant_id=restaurant.id).all()
+    items_by_slug = {it.slug: it for it in existing_items if it.slug}
+    items_by_name = {it.name: it for it in existing_items}
+
     for legacy_name in LEGACY_SUPERSEDED_NAMES:
-        legacy = db.query(MenuItem).filter_by(restaurant_id=restaurant.id, name=legacy_name).first()
-        if not legacy or legacy.slug in {spec.slug for spec in OFFICIAL_MENU_CATALOG}:
+        legacy = items_by_name.get(legacy_name)
+        if not legacy or legacy.slug in official_slugs:
             continue
         has_refs = bool(
             db.query(OrderItem.id).filter_by(menu_item_id=legacy.id).first()
@@ -231,14 +321,30 @@ def seed_demo(db: Session, *, dry_run: bool = False, overwrite_existing: bool = 
         else:
             if not dry_run:
                 db.delete(legacy)
+                items_by_name.pop(legacy.name, None)
+                if legacy.slug:
+                    items_by_slug.pop(legacy.slug, None)
             report.legacy_superseded_removed += 1
+
+    # Deactivate or remove unused legacy categories outside the official 10-category taxonomy.
+    official_cat_names = {cat_name for cat_name, _, _ in OFFICIAL_CATEGORIES_SPEC}
+    extra_cats = (
+        db.query(MenuCategory)
+        .filter(MenuCategory.restaurant_id == restaurant.id, MenuCategory.name.notin_(official_cat_names))
+        .all()
+    )
+    for extra_cat in extra_cats:
+        has_cat_items = db.query(MenuItem.id).filter_by(category_id=extra_cat.id).first() is not None
+        if not has_cat_items:
+            if not dry_run:
+                db.delete(extra_cat)
+        elif extra_cat.is_active:
+            extra_cat.is_active = False
 
     # Import / upgrade all 88 official items idempotently using stable slugs.
     for spec in OFFICIAL_MENU_CATALOG:
         cat_obj = categories[spec.category]
-        existing = db.query(MenuItem).filter_by(restaurant_id=restaurant.id, slug=spec.slug).first()
-        if not existing:
-            existing = db.query(MenuItem).filter_by(restaurant_id=restaurant.id, name=spec.name).first()
+        existing = items_by_slug.get(spec.slug) or items_by_name.get(spec.name)
 
         if existing is None:
             report.items_created += 1
@@ -269,7 +375,9 @@ def seed_demo(db: Session, *, dry_run: bool = False, overwrite_existing: bool = 
             if not dry_run:
                 report.variants_synced += _apply_spec_to_item(existing, spec, cat_obj.id)
         else:
-            # Preserve existing seeded items (never overwrite manager edits blindly).
+            # Preserve existing seeded items (never overwrite manager edits blindly); only fill empty knowledge slots.
+            if not dry_run:
+                _hydrate_missing_knowledge(existing, spec)
             report.items_preserved += 1
 
     if dry_run:

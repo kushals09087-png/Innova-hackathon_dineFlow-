@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     docs_enabled: bool = True
     allowed_hosts: str = "localhost,127.0.0.1"
 
+    # Voice & multilingual speech provider adapters (credentials remain backend-only)
+    speech_stt_provider: str = "browser_fallback"  # none | browser_fallback | sarvam
+    speech_tts_provider: str = "edge_neural"  # none | browser_fallback | edge_neural | sarvam
+    sarvam_api_key: str = ""
+    sarvam_base_url: str = "https://api.sarvam.ai"
+    voice_cache_dir: str = "data/voice_cache"
+
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
         env_file_encoding="utf-8",
@@ -39,17 +46,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
-        if self.env_name == "production":
+        if self.env_name not in {"development", "dev", "local", "test", "testing"}:
             if len(self.secret_key) < 48 or self.secret_key.startswith("development-only"):
-                raise ValueError("Production requires a unique SECRET_KEY of at least 48 characters")
+                raise ValueError("Non-development environments require a unique SECRET_KEY of at least 48 characters")
             if self.demo_otp_enabled:
-                raise ValueError("DEMO_OTP_ENABLED must be false in production")
+                raise ValueError("DEMO_OTP_ENABLED must be false outside development/test")
             if self.auto_create_schema or self.seed_demo_data:
-                raise ValueError("Disable AUTO_CREATE_SCHEMA and SEED_DEMO_DATA in production; use migrations")
+                raise ValueError("Disable AUTO_CREATE_SCHEMA and SEED_DEMO_DATA outside development/test; use migrations")
             if not self.cors_origins or "*" in self.cors_origins:
-                raise ValueError("Production CORS must contain explicit trusted frontend origins")
+                raise ValueError("Non-development CORS must contain explicit trusted frontend origins")
             if not self.trusted_hosts or "*" in self.trusted_hosts:
-                raise ValueError("Production ALLOWED_HOSTS must contain explicit trusted hostnames")
+                raise ValueError("Non-development ALLOWED_HOSTS must contain explicit trusted hostnames")
         return self
 
 

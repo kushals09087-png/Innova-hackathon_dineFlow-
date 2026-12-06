@@ -1,22 +1,37 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   ArrowLeft, ArrowRight, Award, BellRing, Check, ChevronDown, CircleUserRound, ClipboardList,
-  Clock3, CupSoda, Flame, IceCreamCone, Leaf, LogOut, MessageSquareText, Minus, Plus, QrCode,
-  ReceiptText, Search, Send, ShieldCheck, ShoppingBag, ShoppingCart, Sparkles, Star, X,
+  Clock3, CupSoda, Flame, IceCreamCone, Leaf, LogOut, MessageSquareText, Mic, Minus, Plus, QrCode,
+  ReceiptText, Search, Send, ShieldCheck, ShoppingBag, ShoppingCart, Sparkles, Square, Star, Volume2, X,
 } from 'lucide-react'
 import {
   api, cartKey, clearAuth, clearCustomerState, distributeByWeightsPaise, distributeEqualPaise,
-  getSavedUser, getToken, loadCustomerState, money, saveAuth, saveCustomerState,
+  getOrCreateGuestToken, getSavedUser, getToken, loadCustomerState, loadGuestPrefsCache,
+  money, rotateGuestToken, saveAuth, saveCustomerState, saveGuestPrefsCache,
 } from '../api'
 import { BRAND_ASSETS } from '../brandConfig'
+import { LANGUAGE_OPTIONS, mapApiLangToUi, mapUiLangToBcp47, type SupportedLanguage, type TranslationDictionary, useDineFlowLanguage } from '../i18n'
 import type {
-  BillSummary, CustomerOrder, DiningSession, DishReview,
-  MealPeriodConfig, MenuCategory, MenuItem, MenuItemVariant, MenuResponse, Restaurant,
+  BillSummary, CustomerVoicePreferences, DiningSession, DishReview,
+  MealPeriodConfig, MenuCategory, MenuItem, MenuItemVariant, MenuResponse,
+  MultilingualSearchResponse, Restaurant, ServiceRequest, VoiceCapabilitiesResponse,
 } from '../types'
-import { BrandBanner, BrandMark, FoodVisual } from './BrandMark'
+import { markIntroCompletedInSession, shouldShowInitialIntro } from '../utils/introState'
+import { BrandBanner, BrandMark, FoodVisual, prefetchDetailImage } from './BrandMark'
+import { CustomerLanguageControls } from './CustomerLanguageControls'
+import { type CustomerRealtimeEvent, useCustomerRealtime } from './CustomerRealtimeHook'
+import { DishNarrationBar, stopAllDishNarrations } from './DishNarrationBar'
+import type { QuickAssistType } from './QuickAssistDrawer'
 import { SplashScreen } from './SplashScreen'
+
+const LiveTrackDrawer = lazy(() => import('./LiveTrackDrawer').then(m => ({ default: m.LiveTrackDrawer })))
+const QuickAssistDrawer = lazy(() => import('./QuickAssistDrawer').then(m => ({ default: m.QuickAssistDrawer })))
+const VoiceSettingsModal = lazy(() => import('./VoiceSettingsModal'))
+
+let cachedVoiceCapabilities: VoiceCapabilitiesResponse | null = null
+const MENU_CLIENT_TTL_MS = 15_000
 
 type FocusView = 'VEG' | 'NON_VEG' | 'BEVERAGES' | 'DESSERTS'
 
@@ -52,14 +67,14 @@ function formatCardPrice(item: MenuItem, activeVariant: MenuItemVariant | null):
 function FloatingFoods({ type }: { type: 'VEG' | 'NON_VEG' }) {
   const tokens = type === 'VEG'
     ? [
-        { img: '/food-images/paneer-tikka.webp', x: '74%', y: '10%', d: '0s', size: 68 },
-        { img: '/food-images/masala-dosa.webp', x: '80%', y: '60%', d: '1.3s', size: 62 },
-        { img: '/food-images/idli-sambar-2-pcs.webp', x: '66%', y: '68%', d: '.6s', size: 54 },
+        { img: '/food-images/thumbs/paneer-tikka.webp', x: '74%', y: '10%', d: '0s', size: 68 },
+        { img: '/food-images/thumbs/masala-dosa.webp', x: '80%', y: '60%', d: '1.3s', size: 62 },
+        { img: '/food-images/thumbs/idli-sambar-2-pcs.webp', x: '66%', y: '68%', d: '.6s', size: 54 },
       ]
     : [
-        { img: '/food-images/chicken-tikka.webp', x: '74%', y: '10%', d: '.3s', size: 68 },
-        { img: '/food-images/hyderabadi-chicken-dum-biryani.webp', x: '80%', y: '60%', d: '1.1s', size: 62 },
-        { img: '/food-images/butter-chicken.webp', x: '66%', y: '68%', d: '.7s', size: 54 },
+        { img: '/food-images/thumbs/chicken-tikka.webp', x: '74%', y: '10%', d: '.3s', size: 68 },
+        { img: '/food-images/thumbs/hyderabadi-chicken-dum-biryani.webp', x: '80%', y: '60%', d: '1.1s', size: 62 },
+        { img: '/food-images/thumbs/butter-chicken.webp', x: '66%', y: '68%', d: '.7s', size: 54 },
       ]
   return (
     <div className="floating-foods" aria-hidden="true">
@@ -69,23 +84,41 @@ function FloatingFoods({ type }: { type: 'VEG' | 'NON_VEG' }) {
           className="floating-photo-orb"
           style={{ left: item.x, top: item.y, width: item.size, height: item.size, animationDelay: item.d }}
         >
-          <img src={item.img} alt="" loading="lazy" />
+          <img src={item.img} alt="" width={item.size} height={item.size} loading="lazy" decoding="async" />
         </span>
       ))}
     </div>
   )
 }
 
+const DEFAULT_VOICE_PREFS: CustomerVoicePreferences = {
+  system_language: 'en-IN',
+  voice_language: 'en-IN',
+  voice_profile: 'INDIAN_FEMALE',
+  ui_language: 'en-IN',
+  voice_search_language: 'auto',
+  narration_language: 'en-IN',
+  narration_voice: 'INDIAN_FEMALE',
+}
+
+function normalisePrefsShape(raw: CustomerVoicePreferences): CustomerVoicePreferences {
+  const sys = raw.system_language || raw.ui_language || 'en-IN'
+  const voice = raw.voice_language || raw.narration_language || 'en-IN'
+  const prof = raw.voice_profile || raw.narration_voice || 'INDIAN_FEMALE'
+  return {
+    ...raw,
+    system_language: sys,
+    voice_language: voice,
+    voice_profile: prof,
+    ui_language: sys,
+    narration_language: voice,
+    narration_voice: prof,
+  }
+}
+
 export function CustomerExperience() {
   const { slug = 'demo-cafe' } = useParams()
-  const [showSplash, setShowSplash] = useState(() => {
-    if (typeof window === 'undefined') return true
-    const params = new URLSearchParams(window.location.search)
-    if (params.get('intro') === '1' || params.get('replayIntro') === '1') return true
-    const savedSnapshot = loadCustomerState(slug)
-    const hasActiveCustomerSession = Boolean(getToken() && getSavedUser()?.role === 'CUSTOMER' && savedSnapshot?.session)
-    return !hasActiveCustomerSession
-  })
+  const [showSplash, setShowSplash] = useState<boolean>(() => shouldShowInitialIntro())
   const [restaurant, setRestaurant] = useState<Restaurant | null>(null)
   const [loadingRestaurant, setLoadingRestaurant] = useState(true)
   const [phase, setPhase] = useState<'entry' | 'table' | 'categories' | 'menu'>('entry')
@@ -110,18 +143,40 @@ export function CustomerExperience() {
   const [isTransition, setIsTransition] = useState(false)
   const [transitionMessage, setTransitionMessage] = useState<string | null>(null)
   const [allergyNote, setAllergyNote] = useState<string>(BRAND_ASSETS.allergyNote)
-  const [secondsUntilChange, setSecondsUntilChange] = useState(0)
   const [restaurantTimezone, setRestaurantTimezone] = useState('Asia/Kolkata')
   const [itemCatalog, setItemCatalog] = useState<Record<number, MenuItem>>({})
   const [selectedVariantByItem, setSelectedVariantByItem] = useState<Record<number, number>>({})
   const [selectedDish, setSelectedDish] = useState<MenuItem | null>(null)
+  const [dishAutoPlayToken, setDishAutoPlayToken] = useState(0)
   const [search, setSearch] = useState('')
+  const [remoteSearchIds, setRemoteSearchIds] = useState<number[] | null>(null)
+  const [isListening, setIsListening] = useState(false)
+  const [voiceSearchNotice, setVoiceSearchNotice] = useState('')
+  const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false)
+  const [voiceCapabilities, setVoiceCapabilities] = useState<VoiceCapabilitiesResponse | null>(() => cachedVoiceCapabilities)
+  const [isOffline, setIsOffline] = useState<boolean>(() => typeof navigator !== 'undefined' && navigator.onLine === false)
+  const [restaurantReloadTick, setRestaurantReloadTick] = useState(0)
+  const menuCacheRef = useRef<Map<string, { menu: MenuResponse; at: number }>>(new Map())
+  const secondsUntilChangeRef = useRef(0)
+  const [voicePrefs, setVoicePrefs] = useState<CustomerVoicePreferences>(() => {
+    const cached = loadGuestPrefsCache<CustomerVoicePreferences>()
+    return cached ? normalisePrefsShape(cached) : DEFAULT_VOICE_PREFS
+  })
+  const voicePrefsRef = useRef<CustomerVoicePreferences>(voicePrefs)
+  voicePrefsRef.current = voicePrefs
+  const guestCustomizedRef = useRef(false)
+  const menuAbortRef = useRef<AbortController | null>(null)
+  const recognitionRef = useRef<{ stop: () => void; abort?: () => void } | null>(null)
   const [cart, setCart] = useState<Record<string, number>>({})
   const [cartMeta, setCartMeta] = useState<Record<string, CartEntryMeta>>({})
   const [customerNote, setCustomerNote] = useState('')
   const [cartOpen, setCartOpen] = useState(false)
   const [billOpen, setBillOpen] = useState(false)
   const [ordersOpen, setOrdersOpen] = useState(false)
+  const [quickAssistOpen, setQuickAssistOpen] = useState(false)
+  const [highlightOrderId, setHighlightOrderId] = useState<number | null>(null)
+  const [realtimeTick, setRealtimeTick] = useState(0)
+  const [serviceRequests, setServiceRequests] = useState<ServiceRequest[]>([])
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [toast, setToast] = useState('')
   const [waiterRequestSent, setWaiterRequestSent] = useState(false)
@@ -130,10 +185,64 @@ export function CustomerExperience() {
   const [orderMessage, setOrderMessage] = useState('')
   const [orderRequestKey, setOrderRequestKey] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const { lang, setLanguage, t } = useDineFlowLanguage()
+  const systemApiLang = useMemo(
+    () => LANGUAGE_OPTIONS.find(o => o.code === lang)?.apiCode || 'en-IN',
+    [lang],
+  )
+  const activeVoiceLangCode = voicePrefs.voice_language || voicePrefs.narration_language || 'en-IN'
+  const activeVoiceProfile = voicePrefs.voice_profile || voicePrefs.narration_voice || 'INDIAN_FEMALE'
+  const activeVoiceCap = useMemo(
+    () => voiceCapabilities?.languages.find(l => l.code === activeVoiceLangCode),
+    [voiceCapabilities, activeVoiceLangCode],
+  )
 
-  const handleSplashComplete = useCallback(() => {
-    setShowSplash(false)
-  }, [])
+  const applyUiLanguage = useCallback((uiCode: string) => {
+    setLanguage(mapApiLangToUi(uiCode))
+  }, [setLanguage])
+
+  const loadVoicePreferences = useCallback(async () => {
+    if (getToken() && getSavedUser()?.role === 'CUSTOMER') {
+      try {
+        const prefs = await api<CustomerVoicePreferences>('/customer/voice-preferences', {}, true)
+        const normalised = normalisePrefsShape(prefs)
+        if (!normalised.updated_at && guestCustomizedRef.current) {
+          const guest = voicePrefsRef.current
+          const migrated = await api<CustomerVoicePreferences>('/customer/voice-preferences', {
+            method: 'PUT',
+            body: JSON.stringify({
+              system_language: guest.system_language || guest.ui_language,
+              voice_language: guest.voice_language || guest.narration_language,
+              voice_profile: guest.voice_profile || guest.narration_voice,
+              voice_search_language: guest.voice_search_language,
+            }),
+          }, true)
+          const savedNorm = normalisePrefsShape(migrated)
+          setVoicePrefs(savedNorm)
+          applyUiLanguage(savedNorm.system_language || savedNorm.ui_language)
+          return
+        }
+        setVoicePrefs(normalised)
+        applyUiLanguage(normalised.system_language || normalised.ui_language)
+      } catch {
+        /* Preserve local preference if offline. */
+      }
+      return
+    }
+    try {
+      const guestToken = getOrCreateGuestToken()
+      const guestPrefs = await api<CustomerVoicePreferences>(
+        `/public/guest-preferences?restaurant_slug=${encodeURIComponent(slug)}`,
+        { headers: { 'X-Guest-Token': guestToken } },
+      )
+      const norm = normalisePrefsShape(guestPrefs)
+      setVoicePrefs(norm)
+      saveGuestPrefsCache(norm)
+      applyUiLanguage(norm.system_language || norm.ui_language)
+    } catch {
+      /* Preserve sessionStorage cache cleanly. */
+    }
+  }, [applyUiLanguage, slug])
 
   const showToast = useCallback((message: string) => {
     if (toastTimerRef.current !== null) {
@@ -146,6 +255,176 @@ export function CustomerExperience() {
     }, 2600)
   }, [])
 
+  const persistVoicePreferences = async (next: CustomerVoicePreferences, uiLang: SupportedLanguage) => {
+    const cleanNext = normalisePrefsShape(next)
+    if (getToken() && getSavedUser()?.role === 'CUSTOMER') {
+      const saved = await api<CustomerVoicePreferences>('/customer/voice-preferences', {
+        method: 'PUT',
+        body: JSON.stringify({
+          system_language: cleanNext.system_language,
+          voice_language: cleanNext.voice_language,
+          voice_profile: cleanNext.voice_profile,
+          ui_language: cleanNext.ui_language,
+          narration_language: cleanNext.narration_language,
+          narration_voice: cleanNext.narration_voice,
+          voice_search_language: cleanNext.voice_search_language,
+        }),
+      }, true)
+      const normSaved = normalisePrefsShape(saved)
+      setVoicePrefs(normSaved)
+      setLanguage(mapApiLangToUi(normSaved.system_language || normSaved.ui_language))
+      if (normSaved.voice_auto_switched && normSaved.switch_notice) {
+        showToast(normSaved.switch_notice)
+        return
+      }
+      showToast(t.voice.savedFeedback)
+      return
+    }
+
+    guestCustomizedRef.current = true
+    const saved = await api<CustomerVoicePreferences>(
+      `/public/guest-preferences?restaurant_slug=${encodeURIComponent(slug)}`,
+      {
+        method: 'PUT',
+        headers: { 'X-Guest-Token': getOrCreateGuestToken() },
+        body: JSON.stringify({
+          system_language: cleanNext.system_language,
+          voice_language: cleanNext.voice_language,
+          voice_profile: cleanNext.voice_profile,
+          ui_language: cleanNext.ui_language,
+          narration_language: cleanNext.narration_language,
+          narration_voice: cleanNext.narration_voice,
+          voice_search_language: cleanNext.voice_search_language,
+        }),
+      },
+    )
+    const normSaved = normalisePrefsShape(saved)
+    setVoicePrefs(normSaved)
+    saveGuestPrefsCache(normSaved)
+    setLanguage(uiLang)
+    if (normSaved.voice_auto_switched && normSaved.switch_notice) {
+      showToast(normSaved.switch_notice)
+      return
+    }
+    showToast(t.voice.savedFeedback)
+  }
+
+  // Switching System Language MUST update ONLY UI/written language and NEVER touch Voice Language or Voice Profile.
+  const handleSystemLanguageSwitch = (code: SupportedLanguage) => {
+    const opt = LANGUAGE_OPTIONS.find(o => o.code === code)
+    const mappedSys = opt?.apiCode || (code === 'en' ? 'en-IN' : code)
+    const cur = voicePrefsRef.current
+    const preservedVoiceLang = cur.voice_language || cur.narration_language || 'en-IN'
+    const preservedVoiceProfile = cur.voice_profile || cur.narration_voice || 'INDIAN_FEMALE'
+
+    const nextPrefs: CustomerVoicePreferences = {
+      ...cur,
+      system_language: mappedSys,
+      ui_language: mappedSys,
+      voice_language: preservedVoiceLang,
+      narration_language: preservedVoiceLang,
+      voice_profile: preservedVoiceProfile,
+      narration_voice: preservedVoiceProfile,
+    }
+    setLanguage(code)
+    setVoicePrefs(nextPrefs)
+    if (!getToken() || getSavedUser()?.role !== 'CUSTOMER') {
+      guestCustomizedRef.current = true
+      saveGuestPrefsCache(nextPrefs)
+      void api<CustomerVoicePreferences>(
+        `/public/guest-preferences?restaurant_slug=${encodeURIComponent(slug)}`,
+        {
+          method: 'PUT',
+          headers: { 'X-Guest-Token': getOrCreateGuestToken() },
+          body: JSON.stringify({ system_language: mappedSys }),
+        },
+      )
+        .then(saved => {
+          const norm = normalisePrefsShape(saved)
+          setVoicePrefs(norm)
+          saveGuestPrefsCache(norm)
+        })
+        .catch(() => {})
+    } else {
+      void api<CustomerVoicePreferences>('/customer/voice-preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ system_language: mappedSys }),
+      }, true)
+        .then(saved => setVoicePrefs(normalisePrefsShape(saved)))
+        .catch(() => {})
+    }
+
+    const voiceLabel = voiceCapabilities?.languages.find(l => l.code === preservedVoiceLang)?.native_name || preservedVoiceLang
+    showToast(`System: ${opt?.nativeLabel || code} · Audio stays ${voiceLabel}`)
+    if (phase === 'menu') {
+      void fetchMenuForView(focusView, true, mappedSys, true).catch(() => {})
+    }
+  }
+
+  // Switching Audio Language MUST update ONLY spoken voice preference and NEVER touch System Language.
+  const handleAudioLanguageSwitch = (nextVoiceCode: string) => {
+    stopAllDishNarrations()
+    const cur = voicePrefsRef.current
+    const preservedSysLang = systemApiLang || cur.system_language || cur.ui_language || 'en-IN'
+    const low = nextVoiceCode.toLowerCase()
+    const isEnglishAudio = low === 'en' || low === 'en-in' || low === 'en-us'
+    let nextProfile = cur.voice_profile || cur.narration_voice || 'INDIAN_FEMALE'
+    let switchMsg: string | null = null
+    if (!isEnglishAudio && (nextProfile === 'US_MALE' || nextProfile === 'US_FEMALE')) {
+      nextProfile = nextProfile === 'US_MALE' ? 'INDIAN_MALE' : 'INDIAN_FEMALE'
+      const langName = voiceCapabilities?.languages.find(l => l.code === nextVoiceCode)?.name_en || nextVoiceCode
+      switchMsg = `Audio adjusted to ${nextProfile === 'INDIAN_MALE' ? 'Indian Male' : 'Indian Female'} for ${langName}.`
+    }
+
+    const nextPrefs: CustomerVoicePreferences = {
+      ...cur,
+      system_language: preservedSysLang,
+      ui_language: preservedSysLang,
+      voice_language: nextVoiceCode,
+      narration_language: nextVoiceCode,
+      voice_profile: nextProfile,
+      narration_voice: nextProfile,
+      voice_auto_switched: Boolean(switchMsg),
+      switch_notice: switchMsg,
+    }
+    setVoicePrefs(nextPrefs)
+
+    if (!getToken() || getSavedUser()?.role !== 'CUSTOMER') {
+      guestCustomizedRef.current = true
+      saveGuestPrefsCache(nextPrefs)
+      void api<CustomerVoicePreferences>(
+        `/public/guest-preferences?restaurant_slug=${encodeURIComponent(slug)}`,
+        {
+          method: 'PUT',
+          headers: { 'X-Guest-Token': getOrCreateGuestToken() },
+          body: JSON.stringify({ voice_language: nextVoiceCode, voice_profile: nextProfile }),
+        },
+      )
+        .then(saved => {
+          const norm = normalisePrefsShape(saved)
+          setVoicePrefs(norm)
+          saveGuestPrefsCache(norm)
+        })
+        .catch(() => {})
+    } else {
+      void api<CustomerVoicePreferences>('/customer/voice-preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ voice_language: nextVoiceCode, voice_profile: nextProfile }),
+      }, true)
+        .then(saved => setVoicePrefs(normalisePrefsShape(saved)))
+        .catch(() => {})
+    }
+
+    const voiceLabel = voiceCapabilities?.languages.find(l => l.code === nextVoiceCode)?.native_name || nextVoiceCode
+    const sysLabel = LANGUAGE_OPTIONS.find(o => o.code === lang)?.nativeLabel || lang
+    showToast(switchMsg || `Audio: ${voiceLabel} · System stays ${sysLabel}`)
+  }
+
+  const handleSplashComplete = useCallback(() => {
+    markIntroCompletedInSession()
+    setShowSplash(false)
+  }, [])
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
@@ -155,64 +434,99 @@ export function CustomerExperience() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
-      if (accountMenuOpen) setAccountMenuOpen(false)
-      else if (selectedDish) setSelectedDish(null)
+      if (voiceSettingsOpen) setVoiceSettingsOpen(false)
+      else if (accountMenuOpen) setAccountMenuOpen(false)
+      else if (selectedDish) { stopAllDishNarrations(); setSelectedDish(null) }
       else if (cartOpen) setCartOpen(false)
       else if (billOpen) setBillOpen(false)
       else if (ordersOpen) setOrdersOpen(false)
+      else if (quickAssistOpen) setQuickAssistOpen(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [accountMenuOpen, selectedDish, cartOpen, billOpen, ordersOpen])
+  }, [voiceSettingsOpen, accountMenuOpen, selectedDish, cartOpen, billOpen, ordersOpen, quickAssistOpen])
 
-  const fetchMenuForView = useCallback(async (view?: FocusView, silent = false) => {
-    if (!silent) setMenuLoading(true)
-    try {
-      const qs = view === 'VEG' || view === 'NON_VEG'
-        ? `?food_type=${view}`
-        : view === 'BEVERAGES' || view === 'DESSERTS'
-          ? `?category_name=${view}`
-          : ''
-      const menu = await api<MenuResponse>(`/public/restaurants/${slug}/menu${qs}`)
-      setActivePeriod(menu.active_period)
-      setNextPeriod(menu.next_period)
-      setIsTransition(Boolean(menu.is_transition))
-      setTransitionMessage(menu.transition_message || null)
-      if (menu.allergy_note) setAllergyNote(menu.allergy_note)
-      setSecondsUntilChange(menu.seconds_until_change)
-      setRestaurantTimezone(menu.timezone)
-      if (view) {
-        setCategories(menu.categories)
-        setItems(menu.items)
-        setItemCatalog(prev => {
-          const next = { ...prev }
-          for (const item of menu.items) next[item.id] = item
-          return next
-        })
-        setSelectedVariantByItem(prev => {
-          const next = { ...prev }
-          for (const item of menu.items) {
-            if (!next[item.id]) {
-              const defVar = getDefaultVariant(item)
-              if (defVar) next[item.id] = defVar.id
-            }
+  const applyMenuPayload = useCallback((menu: MenuResponse, view?: FocusView) => {
+    setActivePeriod(menu.active_period)
+    setNextPeriod(menu.next_period)
+    setIsTransition(Boolean(menu.is_transition))
+    setTransitionMessage(menu.transition_message || null)
+    if (menu.allergy_note) setAllergyNote(menu.allergy_note)
+    secondsUntilChangeRef.current = menu.seconds_until_change
+    setRestaurantTimezone(menu.timezone)
+    if (view) {
+      setCategories(menu.categories)
+      setItems(menu.items)
+      setItemCatalog(prev => {
+        const next = { ...prev }
+        for (const item of menu.items) next[item.id] = item
+        return next
+      })
+      setSelectedVariantByItem(prev => {
+        const next = { ...prev }
+        for (const item of menu.items) {
+          if (!next[item.id]) {
+            const defVar = getDefaultVariant(item)
+            if (defVar) next[item.id] = defVar.id
           }
-          return next
-        })
-        setSelectedDish(prev => {
-          if (!prev) return null
-          return menu.items.find(it => it.id === prev.id) || prev
-        })
-      }
-      return menu
-    } finally {
-      if (!silent) setMenuLoading(false)
+        }
+        return next
+      })
+      setSelectedDish(prev => {
+        if (!prev) return null
+        return menu.items.find(it => it.id === prev.id) || prev
+      })
     }
-  }, [slug])
+  }, [])
+
+  const fetchMenuForView = useCallback(async (
+    view?: FocusView,
+    silent = false,
+    langOverride?: string,
+    force = false,
+  ) => {
+    const effectiveLang = langOverride || systemApiLang
+    const cacheKey = `${slug}:${view || 'ALL'}:${effectiveLang}`
+    const cached = menuCacheRef.current.get(cacheKey)
+    if (!force && cached) {
+      applyMenuPayload(cached.menu, view)
+      if (Date.now() - cached.at < MENU_CLIENT_TTL_MS) {
+        return cached.menu
+      }
+      silent = true
+    }
+
+    if (view && menuAbortRef.current) {
+      menuAbortRef.current.abort()
+    }
+    const controller = view ? new AbortController() : null
+    if (controller) menuAbortRef.current = controller
+    if (!silent && !cached) setMenuLoading(true)
+    try {
+      const params = new URLSearchParams()
+      if (view === 'VEG' || view === 'NON_VEG') params.set('food_type', view)
+      else if (view === 'BEVERAGES' || view === 'DESSERTS') params.set('category_name', view)
+      params.set('lang', effectiveLang)
+      const menu = await api<MenuResponse>(
+        `/public/restaurants/${slug}/menu?${params.toString()}`,
+        controller ? { signal: controller.signal } : {},
+      )
+      if (controller?.signal.aborted) return menu
+      menuCacheRef.current.set(cacheKey, { menu, at: Date.now() })
+      applyMenuPayload(menu, view)
+      return menu
+    } catch (e) {
+      if ((e as { name?: string })?.name === 'AbortError') return undefined as unknown as MenuResponse
+      throw e
+    } finally {
+      if (!silent && (!controller || !controller.signal.aborted)) setMenuLoading(false)
+    }
+  }, [slug, systemApiLang, applyMenuPayload])
 
   const openCategory = useCallback(async (view: FocusView) => {
     setError('')
-    setBusy(true)
+    setSearch('')
+    setRemoteSearchIds(null)
     setSelectedCategoryId(null)
     setFocusView(view)
     setFoodType(view === 'NON_VEG' ? 'NON_VEG' : 'VEG')
@@ -221,46 +535,75 @@ export function CustomerExperience() {
       await fetchMenuForView(view, false)
     } catch (e) {
       setError((e as Error).message)
-    } finally {
-      setBusy(false)
     }
   }, [fetchMenuForView])
+
+  const initMountRef = useRef({ fetchMenuForView, loadVoicePreferences })
+  initMountRef.current = { fetchMenuForView, loadVoicePreferences }
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false)
+    const onOffline = () => setIsOffline(true)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
     setLoadingRestaurant(true)
+    setError('')
+    if (!cachedVoiceCapabilities) {
+      void api<VoiceCapabilitiesResponse>('/public/voice/capabilities')
+        .then(caps => {
+          cachedVoiceCapabilities = caps
+          if (active) setVoiceCapabilities(caps)
+        })
+        .catch(() => {})
+    }
+    void initMountRef.current.loadVoicePreferences()
     api<Restaurant>(`/public/restaurants/${slug}`)
       .then(async (rest) => {
         if (!active) return
         setRestaurant(rest)
         setRestaurantTimezone(rest.timezone || 'Asia/Kolkata')
-        void fetchMenuForView(undefined, true).catch(() => { /* Period banner optional on initial load */ })
         const savedUser = getSavedUser()
         const savedSnapshot = loadCustomerState(slug)
         if (getToken() && savedUser?.role === 'CUSTOMER' && savedSnapshot?.session) {
+          setCustomerName(savedSnapshot.customerName)
+          setTableNumber(savedSnapshot.tableNumber)
+          setSession(savedSnapshot.session)
+          setFoodType(savedSnapshot.foodType)
+          const restoredView: FocusView = savedSnapshot.focusView || savedSnapshot.foodType || 'VEG'
+          setFocusView(restoredView)
+          setCart(savedSnapshot.cart || {})
+          setCartMeta(savedSnapshot.cartVariants || {})
+          setItemCatalog(savedSnapshot.itemCatalog || {})
+          setWaiterRequestId(savedSnapshot.waiterRequestId ?? null)
+          setWaiterRequestSent(Boolean(savedSnapshot.waiterRequestSent))
+          setWaiterStatus(savedSnapshot.waiterStatus || '')
+          const restoredPhase = savedSnapshot.phase === 'menu' ? 'menu' : 'categories'
+          setPhase(restoredPhase)
+
+          // Run session validation and single menu fetch concurrently without double menu loading
+          const billCheck = api<BillSummary>(`/customer/sessions/${savedSnapshot.session.id}/bill`, {}, true)
+          const menuInit = restoredPhase === 'menu'
+            ? initMountRef.current.fetchMenuForView(restoredView, true)
+            : initMountRef.current.fetchMenuForView(undefined, true)
+          void menuInit.catch(() => {})
           try {
-            await api<BillSummary>(`/customer/sessions/${savedSnapshot.session.id}/bill`, {}, true)
-            if (!active) return
-            setCustomerName(savedSnapshot.customerName)
-            setTableNumber(savedSnapshot.tableNumber)
-            setSession(savedSnapshot.session)
-            setFoodType(savedSnapshot.foodType)
-            const restoredView: FocusView = savedSnapshot.focusView || savedSnapshot.foodType || 'VEG'
-            setFocusView(restoredView)
-            setCart(savedSnapshot.cart || {})
-            setCartMeta(savedSnapshot.cartVariants || {})
-            setItemCatalog(savedSnapshot.itemCatalog || {})
-            setWaiterRequestId(savedSnapshot.waiterRequestId ?? null)
-            setWaiterRequestSent(Boolean(savedSnapshot.waiterRequestSent))
-            setWaiterStatus(savedSnapshot.waiterStatus || '')
-            if (savedSnapshot.phase === 'menu') {
-              await openCategory(restoredView)
-            } else {
-              setPhase('categories')
-            }
+            await billCheck
           } catch {
+            if (!active) return
             clearCustomerState(slug)
+            setSession(null)
+            setPhase('table')
           }
+        } else {
+          void initMountRef.current.fetchMenuForView(undefined, true).catch(() => { /* Period banner optional */ })
         }
       })
       .catch((e: Error) => {
@@ -270,30 +613,35 @@ export function CustomerExperience() {
         if (active) setLoadingRestaurant(false)
       })
     const refreshTimer = window.setInterval(() => {
-      void api<Restaurant>(`/public/restaurants/${slug}`).then(setRestaurant).catch(() => {})
-    }, 30_000)
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void api<Restaurant>(`/public/restaurants/${slug}`).then(setRestaurant).catch(() => {})
+      }
+    }, 90_000)
     return () => {
       active = false
       window.clearInterval(refreshTimer)
     }
-  }, [slug, openCategory, fetchMenuForView])
+  }, [slug, restaurantReloadTick])
 
-  // Automatic meal-period boundary timer + background sync so menu updates without manual page refresh
+  // Automatic meal-period boundary timer + WS-aware slow sync (zero double-fetch on navigation)
   useEffect(() => {
     if (phase !== 'menu' && phase !== 'categories') return
     const targetView = phase === 'menu' ? focusView : undefined
-    const boundaryMs = secondsUntilChange > 0 ? Math.min(secondsUntilChange + 1, 1800) * 1000 : 60_000
+    const sec = secondsUntilChangeRef.current
+    const boundaryMs = sec > 0 ? Math.min(Math.max(sec + 1, 5), 1800) * 1000 : 60_000
     const boundaryTimer = window.setTimeout(() => {
-      void fetchMenuForView(targetView, true).catch(() => {})
+      void fetchMenuForView(targetView, true, undefined, true).catch(() => {})
     }, boundaryMs)
     const heartbeatTimer = window.setInterval(() => {
-      void fetchMenuForView(targetView, true).catch(() => {})
-    }, 30_000)
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void fetchMenuForView(targetView, true, undefined, true).catch(() => {})
+      }
+    }, 60_000)
     return () => {
       window.clearTimeout(boundaryTimer)
       window.clearInterval(heartbeatTimer)
     }
-  }, [phase, focusView, secondsUntilChange, fetchMenuForView])
+  }, [phase, focusView, fetchMenuForView])
 
   useEffect(() => {
     if (!session || phase === 'entry' || phase === 'table') return
@@ -314,11 +662,22 @@ export function CustomerExperience() {
   }, [slug, session, phase, customerName, tableNumber, foodType, focusView, cart, cartMeta, itemCatalog, waiterRequestId, waiterRequestSent, waiterStatus])
 
   const leaveSession = () => {
+    stopAllDishNarrations()
     clearCustomerState(slug)
     clearAuth()
+    rotateGuestToken()
+    guestCustomizedRef.current = false
+    setLanguage('en')
+    setVoicePrefs(DEFAULT_VOICE_PREFS)
     setAccountMenuOpen(false)
     setSession(null)
     setCustomerName('')
+    setTableNumber('')
+    setSelectedCategoryId(null)
+    setSelectedDish(null)
+    setSearch('')
+    setRemoteSearchIds(null)
+    setServiceRequests([])
     setCart({})
     setCartMeta({})
     setCustomerNote('')
@@ -364,6 +723,7 @@ export function CustomerExperience() {
       })
       saveAuth(auth.access_token, { name: auth.name, role: auth.role })
       setCustomerName(auth.name)
+      void loadVoicePreferences()
       setPhase('table')
     } catch (e) {
       setError((e as Error).message)
@@ -404,14 +764,139 @@ export function CustomerExperience() {
     [categories, foodType],
   )
 
+  // Multilingual backend database search synchronization
+  useEffect(() => {
+    const trimmed = search.trim()
+    if (!trimmed) {
+      setRemoteSearchIds(null)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      const qs = new URLSearchParams({
+        q: trimmed,
+        lang: voicePrefs.voice_search_language || 'auto',
+        display_lang: systemApiLang,
+      })
+      if (focusView === 'VEG' || focusView === 'NON_VEG') {
+        qs.set('food_type', focusView)
+      }
+      api<MultilingualSearchResponse>(`/public/restaurants/${slug}/menu/search?${qs.toString()}`)
+        .then(res => {
+          if (cancelled) return
+          const matchedIds = res.matches.map(m => m.item.id)
+          setRemoteSearchIds(matchedIds)
+          setItemCatalog(prev => {
+            const next = { ...prev }
+            for (const m of res.matches) next[m.item.id] = m.item
+            return next
+          })
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteSearchIds(null)
+        })
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [search, slug, voicePrefs.voice_search_language, systemApiLang, focusView])
+
+  const toggleVoiceSearch = () => {
+    setVoiceSearchNotice('')
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop()
+      setIsListening(false)
+      return
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string
+        interimResults: boolean
+        maxAlternatives: number
+        continuous: boolean
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
+        onerror: ((ev: { error: string }) => void) | null
+        onend: (() => void) | null
+        start: () => void
+        stop: () => void
+      }
+      webkitSpeechRecognition?: new () => {
+        lang: string
+        interimResults: boolean
+        maxAlternatives: number
+        continuous: boolean
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
+        onerror: ((ev: { error: string }) => void) | null
+        onend: (() => void) | null
+        start: () => void
+        stop: () => void
+      }
+    }
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition
+    if (!SpeechRec) {
+      setVoiceSearchNotice(t.voice.micUnsupported)
+      return
+    }
+    try {
+      const rec = new SpeechRec()
+      const selected = voicePrefs.voice_search_language
+      const resolvedBcp47 = selected && selected !== 'auto'
+        ? (voiceCapabilities?.languages.find(l => l.code === selected)?.bcp47 || selected)
+        : mapUiLangToBcp47(lang)
+      rec.lang = resolvedBcp47
+      rec.interimResults = true
+      rec.continuous = false
+      rec.maxAlternatives = 1
+      rec.onresult = ev => {
+        const chunks: string[] = []
+        for (let i = 0; i < ev.results.length; i += 1) {
+          const item = ev.results[i]?.[0]?.transcript
+          if (item) chunks.push(item)
+        }
+        if (chunks.length) {
+          setSearch(chunks.join(' ').trim())
+        }
+      }
+      rec.onerror = ev => {
+        setIsListening(false)
+        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+          setVoiceSearchNotice(t.voice.micDenied)
+        } else if (ev.error === 'no-speech') {
+          setVoiceSearchNotice('No speech detected. Tap microphone again or type your dish.')
+        } else {
+          setVoiceSearchNotice(`Voice input issue (${ev.error}). Type directly in search instead.`)
+        }
+      }
+      rec.onend = () => {
+        setIsListening(false)
+        recognitionRef.current = null
+      }
+      recognitionRef.current = rec
+      rec.start()
+      setIsListening(true)
+    } catch {
+      setIsListening(false)
+      setVoiceSearchNotice(t.voice.micUnsupported)
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop()
+      stopAllDishNarrations()
+    }
+  }, [])
+
   const filteredItems = useMemo(() => {
     const query = search.trim().toLowerCase()
     return items.filter(item => {
       if (selectedCategoryId !== null && item.category_id !== selectedCategoryId) return false
       if (!query) return true
+      if (remoteSearchIds !== null && remoteSearchIds.includes(item.id)) return true
       return item.name.toLowerCase().includes(query) || item.description.toLowerCase().includes(query)
     })
-  }, [items, search, selectedCategoryId])
+  }, [items, search, selectedCategoryId, remoteSearchIds])
 
   const groupedMenuSections = useMemo(() => {
     const targetCats = selectedCategoryId === null
@@ -523,8 +1008,11 @@ export function CustomerExperience() {
       setCustomerNote('')
       setCartOpen(false)
       setOrderRequestKey(null)
+      setHighlightOrderId(result.id)
+      setRealtimeTick(prev => prev + 1)
+      setOrdersOpen(true)
       setOrderMessage(`Order #${result.id} sent to the kitchen`)
-      showToast('Your order is on its way to the kitchen!')
+      showToast('Your order is on its way! Opening LiveTrack.')
     } catch (e) {
       setError((e as Error).message)
       void fetchMenuForView(focusView, true).catch(() => {})
@@ -533,25 +1021,81 @@ export function CustomerExperience() {
     }
   }
 
-  const callWaiter = async () => {
+  const loadServiceRequests = useCallback(async () => {
     if (!session) return
-    if (waiterRequestSent && waiterStatus !== 'COMPLETED' && waiterStatus !== 'CANCELLED') return
+    try {
+      const list = await api<ServiceRequest[]>(`/customer/sessions/${session.id}/service-requests`, {}, true)
+      setServiceRequests(list)
+      const openReq = list.find(r => r.status === 'PENDING' || r.status === 'ACCEPTED' || r.status === 'IN_PROGRESS')
+      if (openReq) {
+        setWaiterRequestSent(true)
+        setWaiterRequestId(openReq.id)
+        setWaiterStatus(openReq.status)
+      } else {
+        setWaiterRequestSent(false)
+        setWaiterRequestId(null)
+        setWaiterStatus(list[0]?.status || '')
+      }
+    } catch {
+      /* Preserve last known request state across brief network blips. */
+    }
+  }, [session?.id])
+
+  const sendQuickAssistRequest = async (requestType: QuickAssistType, note: string) => {
+    if (!session) return
     setBusy(true)
     try {
-      const result = await api<{ id: number; status: string; message: string }>('/customer/service-requests', {
+      const result = await api<{
+        id: number
+        status: string
+        message: string
+        already_open?: boolean
+      }>('/customer/service-requests', {
         method: 'POST',
-        body: JSON.stringify({ session_id: session.id, request_type: 'CALL_WAITER' }),
+        body: JSON.stringify({
+          session_id: session.id,
+          request_type: requestType,
+          note,
+        }),
       }, true)
       setWaiterRequestSent(true)
       setWaiterRequestId(result.id)
       setWaiterStatus(result.status)
-      showToast(result.message || 'Waiters have been notified.')
+      setRealtimeTick(prev => prev + 1)
+      await loadServiceRequests()
+      showToast(result.message || t.quickAssist.alreadyActiveNote)
     } catch (e) {
       setError((e as Error).message)
     } finally {
       setBusy(false)
     }
   }
+
+  const handleRealtimeEvent = useCallback((ev: CustomerRealtimeEvent) => {
+    setRealtimeTick(prev => prev + 1)
+    if (ev.type === 'SERVICE_REQUEST_UPDATED') {
+      void loadServiceRequests()
+      if (ev.status === 'ACCEPTED') {
+        showToast(ev.assigned_waiter ? `${ev.assigned_waiter} accepted your QuickAssist request.` : 'Waiter accepted your QuickAssist request.')
+      } else if (ev.status === 'IN_PROGRESS') {
+        showToast('Your waiter is handling your QuickAssist request now.')
+      } else if (ev.status === 'COMPLETED') {
+        showToast('QuickAssist request completed.')
+      }
+    } else if (ev.type === 'ORDER_ITEM_UPDATED' || ev.type === 'ORDER_STATUS_UPDATED') {
+      if (ev.order_status === 'READY') {
+        showToast(`Order #${ev.order_id} is READY!`)
+      } else if (ev.order_status === 'SERVED') {
+        showToast(`Order #${ev.order_id} has been SERVED. Enjoy!`)
+      }
+    }
+  }, [loadServiceRequests, showToast])
+
+  const customerWsConnected = useCustomerRealtime(
+    session?.id,
+    Boolean(session && phase !== 'entry' && phase !== 'table'),
+    handleRealtimeEvent,
+  )
 
   const handleReviewUpdated = (menuItemId: number, averageRating: number, reviewCount: number) => {
     setItems(prev => prev.map(it => it.id === menuItemId ? { ...it, average_rating: averageRating, review_count: reviewCount } : it))
@@ -564,37 +1108,16 @@ export function CustomerExperience() {
   }
 
   useEffect(() => {
-    if (!waiterRequestId || !session) return
-    let active = true
-    let timer: number | undefined
-    const poll = async () => {
-      try {
-        const res = await api<{ status: string }>(`/customer/service-requests/${waiterRequestId}`, {}, true)
-        if (!active) return
-        setWaiterStatus(res.status)
-        if (res.status === 'COMPLETED' || res.status === 'CANCELLED') {
-          setWaiterRequestSent(false)
-          setWaiterRequestId(null)
-          if (timer) window.clearInterval(timer)
-        }
-      } catch {
-        /* Keep the last known state while the network recovers. */
+    if (!session || phase === 'entry' || phase === 'table') return
+    void loadServiceRequests()
+    const pollMs = customerWsConnected ? 25_000 : 6_000
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void loadServiceRequests()
       }
-    }
-    poll()
-    timer = window.setInterval(poll, 4000)
-    return () => {
-      active = false
-      if (timer) window.clearInterval(timer)
-    }
-  }, [waiterRequestId, session?.id])
-
-  if (loadingRestaurant && !showSplash) {
-    return <div className="loading-screen"><BrandMark /><span>Preparing your table…</span></div>
-  }
-  if (!restaurant && !loadingRestaurant) {
-    return <div className="page-shell"><div className="error-card">Restaurant could not be loaded. {error || 'Please try again.'}</div></div>
-  }
+    }, pollMs)
+    return () => window.clearInterval(timer)
+  }, [session?.id, phase, customerWsConnected, loadServiceRequests])
 
   const displayRestaurantName = restaurant?.display_name || restaurant?.name || 'DineFlow'
   const periodHeading = activePeriod?.heading || (foodType === 'VEG' ? 'Fresh & flavourful.' : 'Bold & delicious.')
@@ -612,10 +1135,25 @@ export function CustomerExperience() {
         )}
       </AnimatePresence>
 
+      {isOffline && (
+        <div className="offline-status-banner" role="alert">
+          You are offline. Live updates and ordering require an internet connection.
+        </div>
+      )}
+
       <header className="topbar">
         <div className="topbar-brand"><BrandMark /><div><strong>Dine<em className="flow-accent">Flow</em></strong><span>SCAN • EXPLORE • ORDER</span></div></div>
-        <div className="topbar-restaurant"><span className="eyebrow">YOU'RE DINING AT</span><strong>{displayRestaurantName}</strong></div>
+        <div className="topbar-restaurant"><span className="eyebrow">{t.nav.youAreDiningAt}</span><strong>{displayRestaurantName}</strong></div>
         <div className="topbar-user-wrap">
+          <CustomerLanguageControls
+            systemLanguage={lang}
+            audioLanguage={activeVoiceLangCode}
+            voiceProfile={activeVoiceProfile}
+            capabilities={voiceCapabilities}
+            onSystemLanguageChange={handleSystemLanguageSwitch}
+            onAudioLanguageChange={handleAudioLanguageSwitch}
+            onOpenVoiceProfile={() => setVoiceSettingsOpen(true)}
+          />
           <button
             type="button"
             className="topbar-user topbar-account-btn"
@@ -624,7 +1162,7 @@ export function CustomerExperience() {
           >
             <div className="user-avatar"><CircleUserRound size={17} /></div>
             <div>
-              <span className="eyebrow">CURRENTLY USING</span>
+              <span className="eyebrow">{t.nav.currentlyUsing}</span>
               <strong>{customerName || 'Guest'}{(phase === 'categories' || phase === 'menu') && tableNumber ? ` · Table ${tableNumber}` : ''}</strong>
             </div>
             {phase !== 'entry' && phase !== 'table' && <ChevronDown size={15} className="account-chevron" />}
@@ -643,22 +1181,48 @@ export function CustomerExperience() {
                   <small>{displayRestaurantName} · {restaurantTimezone}</small>
                 </div>
                 <button type="button" onClick={() => { setAccountMenuOpen(false); setOrdersOpen(true) }}>
-                  <ClipboardList size={14} /> Your orders
+                  <ClipboardList size={14} /> {t.nav.liveTrack}
+                </button>
+                <button type="button" onClick={() => { setAccountMenuOpen(false); setQuickAssistOpen(true) }}>
+                  <BellRing size={14} /> {t.nav.quickAssist}
                 </button>
                 <button type="button" onClick={() => { setAccountMenuOpen(false); setBillOpen(true) }}>
-                  <ReceiptText size={14} /> Digital bill & split
+                  <ReceiptText size={14} /> {t.nav.bill}
+                </button>
+                <button type="button" onClick={() => { setAccountMenuOpen(false); setVoiceSettingsOpen(true) }}>
+                  <Volume2 size={14} /> Voice Profile & Audio Preview
                 </button>
                 <button type="button" onClick={() => { setAccountMenuOpen(false); setPhase('table') }}>
-                  <QrCode size={14} /> Switch table
+                  <QrCode size={14} /> {t.nav.switchTable}
                 </button>
                 <button type="button" className="danger-menu-btn" onClick={leaveSession}>
-                  <LogOut size={14} /> Sign out
+                  <LogOut size={14} /> {t.nav.signOut}
                 </button>
               </motion.div>
             )}
           </AnimatePresence>
         </div>
       </header>
+
+      {!restaurant && loadingRestaurant && (
+        <div className="page-shell">
+          <div className="shell-inline-status">
+            <BrandMark small />
+            <span>Loading restaurant experience…</span>
+          </div>
+        </div>
+      )}
+
+      {!restaurant && !loadingRestaurant && (
+        <div className="page-shell">
+          <div className="error-card">
+            <p>Restaurant could not be loaded. {error || 'Please check your connection and try again.'}</p>
+            <button type="button" className="primary-button" onClick={() => setRestaurantReloadTick(x => x + 1)}>
+              Retry connection
+            </button>
+          </div>
+        </div>
+      )}
 
       {phase === 'entry' && restaurant && (
         <main className="entry-layout">
@@ -676,15 +1240,15 @@ export function CustomerExperience() {
             </div>
             <div className="hero-food-collage">
               <div className="hero-showcase-card">
-                <img src="/food-images/hyderabadi-chicken-dum-biryani.webp" alt="Hyderabadi Chicken Dum Biryani" />
+                <img src="/food-images/thumbs/hyderabadi-chicken-dum-biryani.webp" alt="Hyderabadi Chicken Dum Biryani" width={360} height={270} loading="eager" decoding="async" fetchPriority="high" />
                 <span>Royal Biryanis</span>
               </div>
               <div className="hero-showcase-card">
-                <img src="/food-images/paneer-tikka.webp" alt="Paneer Tikka" />
+                <img src="/food-images/thumbs/paneer-tikka.webp" alt="Paneer Tikka" width={360} height={270} loading="eager" decoding="async" fetchPriority="high" />
                 <span>Chef's Signatures</span>
               </div>
               <div className="hero-showcase-card">
-                <img src="/food-images/masala-lemonade.webp" alt="Masala Lemonade" />
+                <img src="/food-images/thumbs/masala-lemonade.webp" alt="Masala Lemonade" width={360} height={270} loading="eager" decoding="async" fetchPriority="high" />
                 <span>All-Day Coolers</span>
               </div>
             </div>
@@ -723,7 +1287,6 @@ export function CustomerExperience() {
             {error && <p className="inline-error">{error}</p>}
             <div className="login-footer">
               <span>Powered by <strong>DineFlow</strong></span>
-              <button type="button" className="text-button replay-intro-link" onClick={() => setShowSplash(true)}>Replay intro</button>
             </div>
           </motion.section>
         </main>
@@ -751,7 +1314,10 @@ export function CustomerExperience() {
                   id="table-seat-input"
                   value={tableNumber}
                   onChange={e => setTableNumber(e.target.value)}
-                  placeholder="e.g. 01, 02, 05"
+                  inputMode="text"
+                  autoComplete="off"
+                  maxLength={24}
+                  placeholder="e.g. 1, 2, 10"
                   autoFocus
                 />
               </div>
@@ -760,7 +1326,13 @@ export function CustomerExperience() {
               </button>
             </form>
             {error && <p className="inline-error">{error}</p>}
-            <div className="login-footer">Need a different account? <button type="button" className="text-button" onClick={leaveSession}>Sign out</button></div>
+            <div className="login-footer">
+              {session ? (
+                <button type="button" className="text-button" onClick={() => setPhase('categories')}>← {t.ui.backToMenu}</button>
+              ) : (
+                <span>Need a different account? <button type="button" className="text-button" onClick={leaveSession}>{t.nav.signOut}</button></span>
+              )}
+            </div>
           </motion.section>
         </main>
       )}
@@ -772,7 +1344,7 @@ export function CustomerExperience() {
               HELLO, {customerName.toUpperCase()} · TABLE {tableNumber}
               {activePeriod ? ` · ${activePeriod.label.toUpperCase()}` : ''}
             </span>
-            <h1>What are you <em>craving today?</em></h1>
+            <h1>{t.categories.cravingHeading} <em>{t.categories.cravingAccent}</em></h1>
             <p>
               {activePeriod
                 ? `${activePeriod.heading} (${activePeriod.start_time} – ${activePeriod.end_time})`
@@ -784,23 +1356,23 @@ export function CustomerExperience() {
               <FloatingFoods type="VEG" />
               <div className="category-glow" />
               <div className="category-photo-badge">
-                <img src="/food-images/paneer-butter-masala.webp" alt="Vegetarian cuisine" />
+                <img src="/food-images/thumbs/paneer-butter-masala.webp" alt="Vegetarian cuisine" width={84} height={84} loading="eager" decoding="async" />
               </div>
               <span className="category-kicker">FRESH · BRIGHT · DELICIOUS</span>
-              <h2>VEG</h2>
-              <p>Fresh Choices, Full of Flavour.</p>
-              <span className="category-cta">Explore vegetarian <ArrowRight size={17} /></span>
+              <h2>{t.categories.vegTitle}</h2>
+              <p>{t.categories.vegTagline}</p>
+              <span className="category-cta">{t.categories.vegCta} <ArrowRight size={17} /></span>
             </motion.button>
             <motion.button type="button" className="category-card nonveg-card" whileHover={{ y: -7, scale: 1.01 }} whileTap={{ scale: .98 }} onClick={() => void openCategory('NON_VEG')}>
               <FloatingFoods type="NON_VEG" />
               <div className="category-glow" />
               <div className="category-photo-badge">
-                <img src="/food-images/butter-chicken.webp" alt="Non-vegetarian cuisine" />
+                <img src="/food-images/thumbs/butter-chicken.webp" alt="Non-vegetarian cuisine" width={84} height={84} loading="eager" decoding="async" />
               </div>
               <span className="category-kicker">RICH · BOLD · SATISFYING</span>
-              <h2>NON-VEG</h2>
-              <p>Bold Flavours, Unforgettable Taste.</p>
-              <span className="category-cta">Explore non-veg <ArrowRight size={17} /></span>
+              <h2>{t.categories.nonVegTitle}</h2>
+              <p>{t.categories.nonVegTagline}</p>
+              <span className="category-cta">{t.categories.nonVegCta} <ArrowRight size={17} /></span>
             </motion.button>
           </div>
           {!activePeriod && transitionMessage && (
@@ -816,16 +1388,16 @@ export function CustomerExperience() {
             <motion.button type="button" className="allday-shortcut-card" whileHover={{ y: -3 }} onClick={() => void openCategory('BEVERAGES')}>
               <span className="allday-shortcut-icon"><CupSoda size={19} /></span>
               <div>
-                <strong>All-Day Beverages · Refresh & Recharge</strong>
-                <small>All-day coolers, mocktails, lassi and shakes</small>
+                <strong>{t.categories.beveragesTitle}</strong>
+                <small>{t.categories.beveragesSubtitle}</small>
               </div>
               <ArrowRight size={16} />
             </motion.button>
             <motion.button type="button" className="allday-shortcut-card" whileHover={{ y: -3 }} onClick={() => void openCategory('DESSERTS')}>
               <span className="allday-shortcut-icon"><IceCreamCone size={19} /></span>
               <div>
-                <strong>All-Day Desserts · Something Sweet</strong>
-                <small>Traditional and modern desserts</small>
+                <strong>{t.categories.dessertsTitle}</strong>
+                <small>{t.categories.dessertsSubtitle}</small>
               </div>
               <ArrowRight size={16} />
             </motion.button>
@@ -837,13 +1409,13 @@ export function CustomerExperience() {
       {phase === 'menu' && restaurant && (
         <main className="menu-page page-pad">
           <div className="menu-topline">
-            <button type="button" className="back-button" onClick={() => setPhase('categories')}><ArrowLeft size={16} /> Food choices</button>
+            <button type="button" className="back-button" onClick={() => setPhase('categories')}><ArrowLeft size={16} /> {t.nav.backToCategories}</button>
             <div className="menu-badges-row">
               {([
-                ['VEG', 'Vegetarian', <Leaf key="v" size={13} />],
-                ['NON_VEG', 'Non-Vegetarian', <Flame key="n" size={13} />],
-                ['BEVERAGES', 'Beverages', <CupSoda key="b" size={13} />],
-                ['DESSERTS', 'Desserts', <IceCreamCone key="d" size={13} />],
+                ['VEG', t.ui.vegShort, <Leaf key="v" size={13} />],
+                ['NON_VEG', t.ui.nonVegShort, <Flame key="n" size={13} />],
+                ['BEVERAGES', t.ui.beveragesShort, <CupSoda key="b" size={13} />],
+                ['DESSERTS', t.ui.dessertsShort, <IceCreamCone key="d" size={13} />],
               ] as const).map(([viewKey, viewLabel, icon]) => (
                 <button
                   type="button"
@@ -861,9 +1433,9 @@ export function CustomerExperience() {
               )}
             </div>
             <div className="menu-actions">
-              <button type="button" className="bill-button" onClick={() => setOrdersOpen(true)}><ClipboardList size={16} /> Orders</button>
-              <button type="button" className="bill-button" onClick={() => setBillOpen(true)}><ReceiptText size={16} /> Bill</button>
-              <button type="button" className="cart-button" onClick={() => setCartOpen(true)}><ShoppingCart size={17} /> Cart <b>{cartCount}</b></button>
+              <button type="button" className="bill-button" onClick={() => setOrdersOpen(true)}><ClipboardList size={16} /> {t.nav.liveTrack}</button>
+              <button type="button" className="bill-button" onClick={() => setBillOpen(true)}><ReceiptText size={16} /> {t.nav.bill}</button>
+              <button type="button" className="cart-button" onClick={() => setCartOpen(true)}><ShoppingCart size={17} /> {t.nav.cart} <b>{cartCount}</b></button>
             </div>
           </div>
 
@@ -893,7 +1465,39 @@ export function CustomerExperience() {
                     : periodTagline}
               </p>
             </div>
-            <div className="menu-search"><Search size={17} /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Find your favourite…" /></div>
+            <div className="menu-search-stack">
+              <div className={`menu-search ${isListening ? 'listening' : ''}`}>
+                <Search size={17} />
+                <input
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder={t.nav.searchPlaceholder}
+                  aria-label="Search menu in English or Indian languages"
+                />
+                {search && (
+                  <button type="button" className="search-clear-btn" aria-label="Clear search" onClick={() => setSearch('')}>
+                    <X size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`voice-mic-btn ${isListening ? 'active' : ''}`}
+                  aria-label={isListening ? t.voice.stopListening : t.voice.voiceSearchBtnTitle}
+                  title={isListening ? t.voice.stopListening : t.voice.voiceSearchBtnTitle}
+                  onClick={toggleVoiceSearch}
+                >
+                  {isListening ? <Square size={13} /> : <Mic size={16} />}
+                </button>
+              </div>
+              {isListening && (
+                <div className="voice-listening-strip" role="status" aria-live="polite">
+                  <span className="mic-pulse-dot" />
+                  <span>{t.voice.listeningLabel} ({voicePrefs.voice_search_language === 'auto' ? t.voice.autoDetect : voicePrefs.voice_search_language})…</span>
+                  <button type="button" onClick={toggleVoiceSearch}>{t.voice.stopListening}</button>
+                </div>
+              )}
+              {voiceSearchNotice && <p className="voice-inline-notice">{voiceSearchNotice}</p>}
+            </div>
           </div>
 
           {!activePeriod && transitionMessage && (
@@ -944,6 +1548,8 @@ export function CustomerExperience() {
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               onClick={() => {
+                stopAllDishNarrations()
+                setDishAutoPlayToken(0)
                 setSelectedDish(sig)
                 if (sig.is_available && sig.availability_status === 'AVAILABLE') {
                   showToast('Ahh! Good selection! 😋')
@@ -977,7 +1583,7 @@ export function CustomerExperience() {
             </div>
           ) : (
             <div className="menu-sections-stack">
-              {groupedMenuSections.map(({ category, dishes }) => (
+              {groupedMenuSections.map(({ category, dishes }, secIdx) => (
                 <section key={category.id} className="menu-category-section">
                   <div className="menu-category-section-head">
                     <h2>{category.name}</h2>
@@ -1012,13 +1618,17 @@ export function CustomerExperience() {
                           <button
                             type="button"
                             className="food-card-trigger"
+                            onMouseEnter={() => prefetchDetailImage(item.image_url)}
+                            onFocus={() => prefetchDetailImage(item.image_url)}
                             onClick={() => {
+                              stopAllDishNarrations()
+                              setDishAutoPlayToken(0)
                               setSelectedDish(item)
-                              if (canOrder) showToast('Ahh! Good selection! 😋')
+                              if (canOrder) showToast(t.dishPassport.ahhGoodSelection)
                             }}
                           >
                             <div className="food-image">
-                              <FoodVisual item={item} />
+                              <FoodVisual item={item} eager={secIdx === 0 && i < 6} />
                               <span className={`food-dot ${item.food_type.toLowerCase()}`} />
                               {item.is_chef_signature && !unavailable && (
                                 <span className="chef-sig-card-pill"><Award size={11} /> Chef's Signature</span>
@@ -1052,7 +1662,7 @@ export function CustomerExperience() {
                                       ? `${item.spice_level}/5 spice`
                                       : 'Not specified'}
                                 </span>
-                                <span>{item.review_count > 0 ? `${item.review_count} reviews` : 'Tap for details'}</span>
+                                <span>{item.review_count > 0 ? `${item.review_count} ${t.ui.reviewsWord}` : t.ui.tapForDetails}</span>
                               </div>
                             </div>
                           </button>
@@ -1075,17 +1685,31 @@ export function CustomerExperience() {
                           <div className="food-card-action-bar">
                             <button
                               type="button"
+                              className="card-listen-btn"
+                              title={t.voice.listenToDish}
+                              aria-label={`${t.voice.listenToDish}: ${item.name}`}
+                              onClick={() => {
+                                stopAllDishNarrations()
+                                setSelectedDish(item)
+                                setDishAutoPlayToken(Date.now())
+                              }}
+                            >
+                              <Volume2 size={16} />
+                              <span>{t.voice.play}</span>
+                            </button>
+                            <button
+                              type="button"
                               className={`card-add-btn ${inCartQty > 0 ? 'in-cart' : ''}`}
                               disabled={!canOrder}
                               onClick={() => addToCart(item, activeVar?.id ?? null)}
                             >
                               {unavailable
-                                ? 'Currently Unavailable'
+                                ? t.dishPassport.currentlyUnavailable
                                 : unpriced
-                                  ? 'Price to be confirmed'
+                                  ? t.dishPassport.priceTbc
                                   : inCartQty > 0
-                                    ? <>Add more ({inCartQty} in cart) <Plus size={14} /></>
-                                    : <>Add{activeVar ? ` ${activeVar.label}` : ' to Cart'} <Plus size={14} /></>}
+                                    ? <>{t.ui.addMore} ({inCartQty} {t.ui.inCart}) <Plus size={14} /></>
+                                    : <>{activeVar ? `${t.ui.addToCart} (${activeVar.label})` : t.ui.addToCart} <Plus size={14} /></>}
                             </button>
                           </div>
                         </motion.article>
@@ -1122,25 +1746,24 @@ export function CustomerExperience() {
         </main>
       )}
 
-      {phase !== 'entry' && phase !== 'table' && (
-        <button
-          type="button"
-          className={`waiter-fab ${waiterRequestSent ? 'sent' : ''}`}
-          onClick={() => void callWaiter()}
-          disabled={busy || (waiterRequestSent && waiterStatus !== 'COMPLETED' && waiterStatus !== 'CANCELLED')}
-        >
-          {waiterStatus === 'ACCEPTED' || waiterStatus === 'COMPLETED' ? <Check size={20} /> : <BellRing size={20} />}
-          <span>
-            {waiterStatus === 'ACCEPTED'
-              ? 'Waiter is on the way'
-              : waiterStatus === 'COMPLETED'
-                ? 'Call waiter again'
-                : waiterRequestSent
-                  ? 'Waiter notified'
-                  : 'CALL WAITER'}
-          </span>
-        </button>
-      )}
+      {phase !== 'entry' && phase !== 'table' && (() => {
+        const openReqs = serviceRequests.filter(r => r.status === 'PENDING' || r.status === 'ACCEPTED' || r.status === 'IN_PROGRESS')
+        const activeReq = openReqs[0]
+        return (
+          <button
+            type="button"
+            className={`waiter-fab ${activeReq ? 'has-open' : ''}`}
+            onClick={() => setQuickAssistOpen(true)}
+          >
+            <BellRing size={20} />
+            <span>
+              {activeReq
+                ? `${t.quickAssist.fabActiveLabel} · ${openReqs.length} (${t.quickAssist.statuses[activeReq.status as keyof typeof t.quickAssist.statuses] || activeReq.status})`
+                : t.quickAssist.fabLabel}
+            </span>
+          </button>
+        )
+      })()}
       {phase === 'menu' && (
         <button type="button" className="mobile-cart-fab" onClick={() => setCartOpen(true)}>
           <ShoppingBag size={18} /> {cartCount} · {money(cartTotal)}
@@ -1154,10 +1777,32 @@ export function CustomerExperience() {
             initialVariantId={selectedVariantByItem[selectedDish.id] ?? getDefaultVariant(selectedDish)?.id ?? null}
             slug={slug}
             allergyNote={allergyNote}
-            onClose={() => setSelectedDish(null)}
+            narrationLang={activeVoiceLangCode}
+            preferredVoice={activeVoiceProfile}
+            autoTriggerToken={dishAutoPlayToken}
+            t={t}
+            onClose={() => {
+              stopAllDishNarrations()
+              setDishAutoPlayToken(0)
+              setSelectedDish(null)
+            }}
             onAdd={(variantId) => addToCart(selectedDish, variantId)}
             onReviewUpdated={handleReviewUpdated}
           />
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {voiceSettingsOpen && (
+          <Suspense fallback={null}>
+            <VoiceSettingsModal
+              capabilities={voiceCapabilities}
+              preferences={voicePrefs}
+              activeUiLang={lang}
+              t={t}
+              onSave={persistVoicePreferences}
+              onClose={() => setVoiceSettingsOpen(false)}
+            />
+          </Suspense>
         )}
       </AnimatePresence>
       <AnimatePresence>
@@ -1168,6 +1813,7 @@ export function CustomerExperience() {
             hasUnavailable={cartHasUnavailable}
             customerNote={customerNote}
             allergyNote={allergyNote}
+            t={t}
             onNoteChange={setCustomerNote}
             busy={busy}
             onChange={changeQuantity}
@@ -1177,10 +1823,35 @@ export function CustomerExperience() {
         )}
       </AnimatePresence>
       <AnimatePresence>
-        {ordersOpen && session && <OrdersDrawer sessionId={session.id} onClose={() => setOrdersOpen(false)} />}
+        {ordersOpen && session && (
+          <Suspense fallback={null}>
+            <LiveTrackDrawer
+              sessionId={session.id}
+              wsConnected={customerWsConnected}
+              realtimeTick={realtimeTick}
+              highlightOrderId={highlightOrderId}
+              t={t}
+              onClose={() => setOrdersOpen(false)}
+            />
+          </Suspense>
+        )}
       </AnimatePresence>
       <AnimatePresence>
-        {billOpen && session && <BillDrawer sessionId={session.id} onClose={() => setBillOpen(false)} />}
+        {quickAssistOpen && session && (
+          <Suspense fallback={null}>
+            <QuickAssistDrawer
+              requests={serviceRequests}
+              wsConnected={customerWsConnected}
+              busy={busy}
+              t={t}
+              onSend={sendQuickAssistRequest}
+              onClose={() => setQuickAssistOpen(false)}
+            />
+          </Suspense>
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {billOpen && session && <BillDrawer sessionId={session.id} realtimeTick={realtimeTick} t={t} onClose={() => setBillOpen(false)} />}
       </AnimatePresence>
       <AnimatePresence>
         {toast && <motion.div className="toast" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 12 }}>{toast}</motion.div>}
@@ -1195,8 +1866,7 @@ export function CustomerExperience() {
         <span>© {new Date().getFullYear()} DineFlow</span>
         <span>Scan. Explore. Order. Connect. Enjoy.</span>
         <span className="customer-footer-links">
-          <button type="button" className="text-button" onClick={() => setShowSplash(true)}>Replay intro</button>
-          <Link to="/staff/login">Staff access</Link>
+          <Link to="/staff/login">{t.nav.staffAccess}</Link>
         </span>
       </footer>
     </div>
@@ -1204,26 +1874,36 @@ export function CustomerExperience() {
 }
 
 function DishModal({
-  item, initialVariantId, slug, allergyNote, onClose, onAdd, onReviewUpdated,
+  item, initialVariantId, slug, allergyNote, narrationLang, preferredVoice, autoTriggerToken, t, onClose, onAdd, onReviewUpdated,
 }: {
   item: MenuItem; initialVariantId: number | null; slug: string; allergyNote: string;
-  onClose: () => void; onAdd: (variantId: number | null) => void;
+  narrationLang: string; preferredVoice: string; autoTriggerToken?: number;
+  t: TranslationDictionary; onClose: () => void; onAdd: (variantId: number | null) => void;
   onReviewUpdated: (menuItemId: number, averageRating: number, reviewCount: number) => void
 }) {
   const [selectedVariantId, setSelectedVariantId] = useState<number | null>(initialVariantId)
   const [reviews, setReviews] = useState<DishReview[]>([])
   const [reviewsLoading, setReviewsLoading] = useState(true)
+  const [reviewsError, setReviewsError] = useState('')
   const [showAllReviews, setShowAllReviews] = useState(false)
   const [rating, setRating] = useState(5)
   const [spiceFeedback, setSpiceFeedback] = useState(3)
   const [reviewText, setReviewText] = useState('')
   const [reviewBusy, setReviewBusy] = useState(false)
   const [reviewMessage, setReviewMessage] = useState('')
+  const [justAdded, setJustAdded] = useState(false)
 
   const variants = item.variants || []
   const activeVariant = variants.find(v => v.id === selectedVariantId) || getDefaultVariant(item)
   const activePrice = activeVariant?.price_paise ?? item.price_paise
   const unavailable = !item.is_available || item.availability_status !== 'AVAILABLE' || (activeVariant ? !activeVariant.is_available : false)
+
+  const spiceScore = typeof item.spice_level === 'number' && item.spice_level >= 1 && item.spice_level <= 5
+    ? item.spice_level
+    : null
+  const spiceTierLabel = spiceScore !== null
+    ? t.dishPassport.spiceLevels[spiceScore - 1]
+    : (item.spice_profile && item.spice_profile !== 'Not specified' ? item.spice_profile : null)
 
   useEffect(() => {
     setSelectedVariantId(initialVariantId)
@@ -1231,10 +1911,11 @@ function DishModal({
 
   const loadReviews = useCallback(async () => {
     setReviewsLoading(true)
+    setReviewsError('')
     try {
       setReviews(await api<DishReview[]>(`/public/restaurants/${slug}/menu/items/${item.id}/reviews`))
-    } catch {
-      setReviews([])
+    } catch (e) {
+      setReviewsError((e as Error).message || 'Could not load reviews.')
     } finally {
       setReviewsLoading(false)
     }
@@ -1274,26 +1955,42 @@ function DishModal({
 
   return (
     <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose}>
-      <motion.div className="dish-modal" initial={{ opacity: 0, y: 30, scale: .97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 20 }} onClick={e => e.stopPropagation()}>
+      <motion.div className="dish-modal dish-passport-modal" initial={{ opacity: 0, y: 30, scale: .97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 20 }} onClick={e => e.stopPropagation()}>
         <button type="button" className="modal-close" aria-label="Close dish details" onClick={onClose}><X size={19} /></button>
-        <div className="dish-modal-image"><FoodVisual item={item} eager /></div>
+        <div className="dish-modal-image dish-passport-photo">
+          <FoodVisual item={item} eager variant="detail" />
+          <div className="dish-passport-banner">
+            <span>{t.dishPassport.badge}</span>
+            <small>{t.dishPassport.subtitle}</small>
+          </div>
+        </div>
         <div className="dish-modal-content">
           <div className="dish-chip-row">
             <span className={`food-type-chip ${item.food_type.toLowerCase()}`}>
-              {item.food_type === 'VEG' ? <Leaf size={13} /> : <Flame size={13} />} {item.food_type === 'VEG' ? 'Vegetarian' : 'Non-vegetarian'}
+              {item.food_type === 'VEG' ? <Leaf size={13} /> : <Flame size={13} />} {item.food_type === 'VEG' ? t.dishPassport.vegetarian : t.dishPassport.nonVegetarian}
             </span>
             {item.is_chef_signature && (
-              <span className="chef-sig-modal-pill"><Award size={13} /> Chef's Signature</span>
+              <span className="chef-sig-modal-pill"><Award size={13} /> {t.dishPassport.chefSignature}</span>
             )}
-            {unavailable && <span className="unavailable-chip">Currently Unavailable</span>}
+            {unavailable && <span className="unavailable-chip">{t.dishPassport.currentlyUnavailable}</span>}
           </div>
           <div className="dish-name-row"><h2>{item.name}</h2><strong>{money(activePrice)}</strong></div>
           <p className="dish-description">
-            {item.description || 'Not specified in source menu.'}
+            {item.description || t.dishPassport.infoNotProvided}
           </p>
+          <DishNarrationBar
+            slug={slug}
+            menuItemId={item.id}
+            variantId={activeVariant?.id ?? null}
+            itemVersion={`${item.description_version ?? 1}:${activePrice ?? 'tbc'}`}
+            narrationLang={narrationLang}
+            preferredVoice={preferredVoice}
+            t={t}
+            autoTriggerToken={autoTriggerToken}
+          />
           {variants.length > 0 && (
             <div className="dish-variants-box">
-              <h4>CHOOSE OPTION</h4>
+              <h4>{t.dishPassport.chooseOption}</h4>
               <div className="modal-variant-pills">
                 {variants.map(v => (
                   <button
@@ -1310,6 +2007,30 @@ function DishModal({
               </div>
             </div>
           )}
+
+          <div className="passport-spice-card">
+            <div className="passport-spice-head">
+              <span><Flame size={15} /> {t.dishPassport.spiceTitle}</span>
+              <strong>{spiceTierLabel || t.dishPassport.spiceNotSpecified}</strong>
+            </div>
+            {spiceScore !== null ? (
+              <>
+                <div className="spice-meter">
+                  {[1, 2, 3, 4, 5].map(n => (
+                    <i key={n} className={n <= spiceScore ? `active level-${spiceScore}` : ''} />
+                  ))}
+                </div>
+                <div className="spice-scale-labels">
+                  {t.dishPassport.spiceLevels.map((lbl, idx) => (
+                    <span key={lbl} className={idx + 1 === spiceScore ? 'current' : ''}>{lbl}</span>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <small className="passport-spice-missing">{t.dishPassport.spiceNotSpecified}</small>
+            )}
+          </div>
+
           <div className="dish-stats">
             <span>
               <Star size={15} fill={item.review_count > 0 ? 'currentColor' : 'none'} />{' '}
@@ -1319,44 +2040,85 @@ function DishModal({
                 <small>No ratings yet</small>
               )}
             </span>
-            <span>
-              <Flame size={15} />{' '}
-              {item.spice_profile && item.spice_profile !== 'Not specified'
-                ? item.spice_profile
-                : item.spice_level !== null
-                  ? `Spice ${item.spice_level}/5`
-                  : 'Spice: Not specified in source menu'}
-            </span>
           </div>
-          {item.spice_level !== null && (
-            <div className="spice-meter">{[1, 2, 3, 4, 5].map(n => <i key={n} className={n <= item.spice_level! ? 'active' : ''} />)}</div>
+
+          <div className="dish-section">
+            <h4>{t.dishPassport.chefSays}</h4>
+            <p>{item.chef_description ? `“${item.chef_description}”` : t.dishPassport.infoNotProvided}</p>
+          </div>
+          {(item.speciality || item.preparation_method || item.serving_information || item.nutrition_information || (item.accompaniments && item.accompaniments.length > 0)) && (
+            <div className="dish-knowledge-grid">
+              {item.speciality && (
+                <div className="dish-knowledge-card">
+                  <h4>{t.dishPassport.speciality || 'SPECIALITY & TASTE'}</h4>
+                  <p>{item.speciality}</p>
+                </div>
+              )}
+              {item.preparation_method && (
+                <div className="dish-knowledge-card">
+                  <h4>{t.dishPassport.preparationMethod || 'PREPARATION METHOD'}</h4>
+                  <p>{item.preparation_method}</p>
+                </div>
+              )}
+              {item.accompaniments && item.accompaniments.length > 0 && (
+                <div className="dish-knowledge-card">
+                  <h4>{t.dishPassport.accompanimentsLabel || 'SERVED WITH'}</h4>
+                  <div className="ingredient-tags">{item.accompaniments.map(a => <span key={a}>{a}</span>)}</div>
+                </div>
+              )}
+              {item.serving_information && (
+                <div className="dish-knowledge-card">
+                  <h4>{t.dishPassport.servingInfo || 'SERVING SIZE & STYLE'}</h4>
+                  <p>{item.serving_information}</p>
+                </div>
+              )}
+              {item.nutrition_information && (
+                <div className="dish-knowledge-card">
+                  <h4>{t.dishPassport.nutritionInfo || 'NUTRITIONAL OVERVIEW'}</h4>
+                  <p>{item.nutrition_information}</p>
+                </div>
+              )}
+            </div>
           )}
           <div className="dish-section">
-            <h4>THE CHEF SAYS</h4>
-            <p>{item.chef_description ? `“${item.chef_description}”` : 'Information not provided by restaurant.'}</p>
-          </div>
-          <div className="dish-section">
-            <h4>WHAT'S INSIDE</h4>
+            <h4>{t.dishPassport.whatsInside}</h4>
             {item.ingredients.length > 0 ? (
               <div className="ingredient-tags">{item.ingredients.map(x => <span key={x}>{x}</span>)}</div>
             ) : (
-              <p className="info-missing-note">Information not provided by restaurant.</p>
+              <p className="info-missing-note">{t.dishPassport.infoNotProvided}</p>
             )}
           </div>
+          {!item.ingredients_verified && (
+            <div className="staff-confirm-banner">
+              <ShieldCheck size={15} />
+              <span>{t.dishPassport.staffConfirm || 'Please confirm house-specific recipe additions or allergens with our staff.'}</span>
+            </div>
+          )}
           <div className="allergen-note">
             <ShieldCheck size={15} />
-            {item.allergens.length > 0
-              ? `Contains: ${item.allergens.join(', ')}. ${allergyNote}`
-              : allergyNote}
+            <div>
+              <strong>{t.dishPassport.allergenInfo}: </strong>
+              {item.allergens.length > 0
+                ? `Contains: ${item.allergens.join(', ')}. ${allergyNote}`
+                : `${t.dishPassport.noAllergensListed} ${allergyNote}`}
+            </div>
           </div>
 
           <div className="dish-reviews-section">
             <div className="dish-reviews-heading">
-              <div><h4><MessageSquareText size={15} /> DINER REVIEWS</h4><span>Feedback from guests who have tried this dish.</span></div>
+              <div>
+                <h4><MessageSquareText size={15} /> {t.dishPassport.verifiedReviews}</h4>
+                <span>{t.dishPassport.reviewsSubtitle}</span>
+              </div>
               {item.review_count > 0 && <strong>{item.average_rating.toFixed(1)} <Star size={14} fill="currentColor" /></strong>}
             </div>
-            {reviewsLoading ? (
+            {reviewsLoading && reviews.length === 0 ? (
               <p className="review-empty">Loading reviews…</p>
+            ) : reviewsError && reviews.length === 0 ? (
+              <div className="inline-error-retry">
+                <p className="review-empty">{reviewsError}</p>
+                <button type="button" className="subtle-button" onClick={() => void loadReviews()}>Retry</button>
+              </div>
             ) : reviews.length ? (
               <>
                 <div className="review-list">
@@ -1367,7 +2129,10 @@ function DishModal({
                         <span>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</span>
                       </div>
                       <p>{review.comment || 'Enjoyed this dish.'}</p>
-                      <small>{review.is_verified ? 'Verified order' : 'Guest review'} · {new Date(review.created_at).toLocaleDateString()}</small>
+                      <small>
+                        <span className="verified-review-pill"><Check size={11} /> {t.dishPassport.verifiedOrderBadge}</span>
+                        {' · '}{new Date(review.created_at).toLocaleDateString()}
+                      </small>
                     </article>
                   ))}
                 </div>
@@ -1378,10 +2143,10 @@ function DishModal({
                 )}
               </>
             ) : (
-              <p className="review-empty">No written reviews yet. Be the first to share your experience after ordering.</p>
+              <p className="review-empty">{t.dishPassport.noReviewsYet}</p>
             )}
             <div className="review-form">
-              <strong>Rate this dish</strong>
+              <strong>{t.dishPassport.rateDish}</strong>
               <div className="review-controls">
                 <label>Rating
                   <select value={rating} onChange={e => setRating(Number(e.target.value))}>
@@ -1396,7 +2161,7 @@ function DishModal({
               </div>
               <textarea value={reviewText} onChange={e => setReviewText(e.target.value)} maxLength={1200} placeholder="What did you think of this dish?" />
               <button type="button" className="review-submit" onClick={() => void submitReview()} disabled={reviewBusy}>
-                {reviewBusy ? 'Submitting…' : 'Submit verified review'} <ArrowRight size={14} />
+                {reviewBusy ? 'Submitting…' : t.dishPassport.submitReview} <ArrowRight size={14} />
               </button>
               {reviewMessage && <p className="review-message">{reviewMessage}</p>}
             </div>
@@ -1405,22 +2170,35 @@ function DishModal({
           <div className="dish-modal-bottom">
             <div>
               <span className="eyebrow">
-                {unavailable ? 'STOCK NOTICE' : activePrice === null ? 'PRICE NOTICE' : 'CUSTOMER FAVOURITE'}
+                {unavailable ? 'STOCK NOTICE' : activePrice === null ? 'PRICE NOTICE' : t.dishPassport.badge}
               </span>
-              <strong>
+              <motion.strong
+                key={justAdded ? 'added' : 'ready'}
+                initial={{ scale: 0.94, opacity: 0.7 }}
+                animate={{ scale: 1, opacity: 1 }}
+                transition={{ duration: 0.2 }}
+              >
                 {unavailable
-                  ? 'Currently Unavailable'
+                  ? t.dishPassport.currentlyUnavailable
                   : activePrice === null
-                    ? 'Price to be confirmed'
-                    : 'Ahh! Good selection! 😋'}
-              </strong>
+                    ? t.dishPassport.priceTbc
+                    : t.dishPassport.ahhGoodSelection}
+              </motion.strong>
             </div>
-            <button type="button" className="primary-button" disabled={unavailable || activePrice === null} onClick={() => onAdd(activeVariant?.id ?? null)}>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={unavailable || activePrice === null}
+              onClick={() => {
+                setJustAdded(true)
+                onAdd(activeVariant?.id ?? null)
+              }}
+            >
               {unavailable
-                ? 'Currently Unavailable'
+                ? t.dishPassport.currentlyUnavailable
                 : activePrice === null
-                  ? 'Price to be confirmed'
-                  : <>Add{activeVariant ? ` (${activeVariant.label})` : ' to Cart'} <Plus size={17} /></>}
+                  ? t.dishPassport.priceTbc
+                  : <>{activeVariant ? `${t.dishPassport.addToCart} (${activeVariant.label})` : t.dishPassport.addToCart} <Plus size={17} /></>}
             </button>
           </div>
         </div>
@@ -1429,96 +2207,32 @@ function DishModal({
   )
 }
 
-function OrdersDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => void }) {
-  const [orders, setOrders] = useState<CustomerOrder[]>([])
-  const [busy, setBusy] = useState(true)
-  const [error, setError] = useState('')
-
-  const loadOrders = useCallback(async () => {
-    try {
-      setOrders(await api<CustomerOrder[]>(`/customer/sessions/${sessionId}/orders`, {}, true))
-      setError('')
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }, [sessionId])
-
-  useEffect(() => {
-    void loadOrders()
-    const timer = window.setInterval(() => void loadOrders(), 5000)
-    return () => window.clearInterval(timer)
-  }, [loadOrders])
-
-  return (
-    <motion.div className="modal-backdrop cart-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose}>
-      <motion.aside className="cart-drawer bill-drawer" initial={{ x: 420 }} animate={{ x: 0 }} exit={{ x: 420 }} onClick={e => e.stopPropagation()}>
-        <div className="cart-heading">
-          <div><span className="eyebrow">KITCHEN PROGRESS</span><h2>Your orders</h2></div>
-          <button type="button" className="modal-close" aria-label="Close orders" onClick={onClose}><X size={18} /></button>
-        </div>
-        {busy ? (
-          <div className="staff-empty"><span>Loading your orders…</span></div>
-        ) : error ? (
-          <p className="inline-error">{error}</p>
-        ) : orders.length === 0 ? (
-          <div className="empty-state"><ClipboardList size={34} /><h3>No orders placed yet</h3><p>Add dishes to your cart and place an order to track kitchen progress here.</p></div>
-        ) : (
-          <div className="customer-orders-list">
-            {orders.map(order => (
-              <div className="customer-order-card" key={order.id}>
-                <div className="customer-order-head">
-                  <div>
-                    <strong>Order #{order.id}</strong>
-                    <small><Clock3 size={11} /> {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small>
-                  </div>
-                  <span className={`status-pill ${order.status.toLowerCase()}`}>{order.status}</span>
-                </div>
-                {order.customer_note && <p className="customer-order-note">Note: {order.customer_note}</p>}
-                <div className="customer-order-items">
-                  {order.items.map(line => (
-                    <div className="customer-order-item" key={line.id}>
-                      <span>{line.quantity}× {line.item_name}{line.variant_label ? ` (${line.variant_label})` : ''}</span>
-                      <span className={`status-pill ${line.status.toLowerCase()}`}>{line.status}</span>
-                    </div>
-                  ))}
-                </div>
-                <div className="customer-order-foot">
-                  <span>Order total</span>
-                  <strong>{money(order.total_paise)}</strong>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </motion.aside>
-    </motion.div>
-  )
-}
-
-function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => void }) {
+function BillDrawer({ sessionId, realtimeTick, t, onClose }: { sessionId: number; realtimeTick: number; t: TranslationDictionary; onClose: () => void }) {
   const [bill, setBill] = useState<BillSummary | null>(null)
   const [splitMode, setSplitMode] = useState<'EQUAL' | 'ITEM' | 'CUSTOM'>('EQUAL')
   const [people, setPeople] = useState(2)
-  const [itemOwners, setItemOwners] = useState<Record<number, number>>({})
+  const peopleRef = useRef(2)
+  peopleRef.current = people
+  const [itemOwners, setItemOwners] = useState<Record<string, number>>({})
   const [customRupees, setCustomRupees] = useState<string[]>(['', ''])
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
+  const [reloadNonce, setReloadNonce] = useState(0)
 
   useEffect(() => {
     let active = true
+    setError('')
     api<BillSummary>(`/customer/sessions/${sessionId}/bill`, {}, true)
       .then(data => {
         if (!active) return
         setBill(data)
-        const eq = distributeEqualPaise(data.total_paise, 2)
+        const eq = distributeEqualPaise(data.total_paise, peopleRef.current)
         setCustomRupees(eq.map(p => (p / 100).toFixed(2)))
       })
       .catch((e: Error) => { if (active) setError(e.message) })
       .finally(() => { if (active) setBusy(false) })
     return () => { active = false }
-  }, [sessionId])
+  }, [sessionId, realtimeTick, reloadNonce])
 
   const changePeopleCount = (nextCount: number) => {
     const safe = Math.min(30, Math.max(2, nextCount))
@@ -1535,7 +2249,8 @@ function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => 
     if (!bill) return []
     const personWeights = Array.from({ length: people }, () => 0)
     bill.items.forEach((line, idx) => {
-      const owner = Math.min(people - 1, Math.max(0, itemOwners[line.item_id ?? idx] ?? (idx % people)))
+      const ownerKey = `${line.order_id}:${line.item_id ?? idx}`
+      const owner = Math.min(people - 1, Math.max(0, itemOwners[ownerKey] ?? (idx % people)))
       personWeights[owner] += line.line_total_paise
     })
     return distributeByWeightsPaise(bill.total_paise, personWeights)
@@ -1573,18 +2288,21 @@ function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => 
     <motion.div className="modal-backdrop cart-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose}>
       <motion.aside className="cart-drawer bill-drawer" initial={{ x: 420 }} animate={{ x: 0 }} exit={{ x: 420 }} onClick={e => e.stopPropagation()}>
         <div className="cart-heading">
-          <div><span className="eyebrow">{(bill?.restaurant_display_name || 'TABLE SETTLEMENT').toUpperCase()}</span><h2>Your digital bill</h2></div>
-          <button type="button" className="modal-close" aria-label="Close bill" onClick={onClose}><X size={18} /></button>
+          <div><span className="eyebrow">{(bill?.restaurant_display_name || 'TABLE SETTLEMENT').toUpperCase()}</span><h2>{t.ui.billTitle}</h2></div>
+          <button type="button" className="modal-close" aria-label={t.ui.close} onClick={onClose}><X size={18} /></button>
         </div>
-        {busy ? (
-          <div className="staff-empty"><span>Preparing your bill…</span></div>
-        ) : error ? (
-          <p className="inline-error">{error}</p>
+        {busy && !bill ? (
+          <div className="staff-empty"><span>{t.ui.loading}</span></div>
+        ) : error && !bill ? (
+          <div className="inline-error-retry">
+            <p className="inline-error">{error}</p>
+            <button type="button" className="subtle-button" onClick={() => { setBusy(true); setReloadNonce(n => n + 1) }}>Retry</button>
+          </div>
         ) : bill && (
           <div className="bill-content">
             <div className="bill-meta">
-              <span>Table {bill.table_number}</span>
-              <span>{bill.orders_count} order(s)</span>
+              <span>{t.ui.tableLabel} {bill.table_number}</span>
+              <span>{bill.orders_count} {t.nav.orders.toLowerCase()}</span>
             </div>
             {bill.invoices && bill.invoices.length > 0 && (
               <div className="bill-invoice-status">
@@ -1608,12 +2326,12 @@ function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => 
               <div className="empty-state"><ReceiptText size={34} /><h3>No orders yet</h3><p>Your bill will appear here after an order is placed.</p></div>
             )}
             <div className="bill-totals">
-              <div><span>Subtotal</span><strong>{money(bill.subtotal_paise)}</strong></div>
+              <div><span>{t.ui.subtotal}</span><strong>{money(bill.subtotal_paise)}</strong></div>
               {(bill.discount_paise || 0) > 0 && <div><span>Discounts</span><strong>-{money(bill.discount_paise)}</strong></div>}
               {(bill.additional_charge_paise || 0) > 0 && <div><span>Additional charges</span><strong>{money(bill.additional_charge_paise)}</strong></div>}
               <div><span>{`CGST (${(bill.cgst_rate_bps / 100).toFixed(2)}%${bill.tax_inclusive ? ' incl.' : ''})`}</span><strong>{money(bill.cgst_paise)}</strong></div>
               <div><span>{`SGST (${(bill.sgst_rate_bps / 100).toFixed(2)}%${bill.tax_inclusive ? ' incl.' : ''})`}</span><strong>{money(bill.sgst_paise)}</strong></div>
-              <div className="bill-grand-total"><span>Grand total</span><strong>{money(bill.total_paise)}</strong></div>
+              <div className="bill-grand-total"><span>{t.ui.totalPayable}</span><strong>{money(bill.total_paise)}</strong></div>
             </div>
             {bill.is_demo_tax_config && (
               <p className="bill-demo-note"><ShieldCheck size={14} /> {bill.tax_label}.</p>
@@ -1643,7 +2361,7 @@ function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => 
             {splitMode === 'ITEM' && (
               <div className="split-item-box">
                 {bill.items.map((line, idx) => {
-                  const key = line.item_id ?? idx
+                  const key = `${line.order_id}:${line.item_id ?? idx}`
                   const assigned = Math.min(people - 1, Math.max(0, itemOwners[key] ?? (idx % people)))
                   return (
                     <div className="split-item-assign-row" key={key}>
@@ -1701,28 +2419,28 @@ function BillDrawer({ sessionId, onClose }: { sessionId: number; onClose: () => 
 }
 
 function CartDrawer({
-  lines, total, hasUnavailable, customerNote, allergyNote, onNoteChange, busy, onChange, onClose, onOrder,
+  lines, total, hasUnavailable, customerNote, allergyNote, t, onNoteChange, busy, onChange, onClose, onOrder,
 }: {
   lines: { key: string; item: MenuItem; variantId: number | null; variantLabel: string; unitPricePaise: number | null; quantity: number; unavailable: boolean }[];
   total: number; hasUnavailable: boolean;
-  customerNote: string; allergyNote: string; onNoteChange: (note: string) => void; busy: boolean;
+  customerNote: string; allergyNote: string; t: TranslationDictionary; onNoteChange: (note: string) => void; busy: boolean;
   onChange: (key: string, delta: number) => void; onClose: () => void; onOrder: () => void;
 }) {
   return (
     <motion.div className="modal-backdrop cart-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose}>
       <motion.aside className="cart-drawer" initial={{ x: 420 }} animate={{ x: 0 }} exit={{ x: 420 }} onClick={e => e.stopPropagation()}>
         <div className="cart-heading">
-          <div><span className="eyebrow">YOUR SELECTION</span><h2>Your cart</h2></div>
-          <button type="button" className="modal-close" aria-label="Close cart" onClick={onClose}><X size={18} /></button>
+          <div><span className="eyebrow">{t.ui.cartTitle.toUpperCase()}</span><h2>{t.nav.cart}</h2></div>
+          <button type="button" className="modal-close" aria-label={t.ui.close} onClick={onClose}><X size={18} /></button>
         </div>
         {lines.length === 0 ? (
-          <div className="empty-state"><ShoppingBag size={34} /><h3>Your cart is waiting</h3><p>Add a dish you love and it will appear here.</p></div>
+          <div className="empty-state"><ShoppingBag size={34} /><h3>{t.ui.cartEmptyTitle}</h3><p>{t.ui.cartEmptySub}</p></div>
         ) : (
           <>
             <div className="cart-lines">
               {lines.map(line => (
                 <div className="cart-line" key={line.key}>
-                  <div className="cart-line-image"><FoodVisual item={line.item} /></div>
+                  <div className="cart-line-image"><FoodVisual item={line.item} variant="mini" /></div>
                   <div className="cart-line-info">
                     <strong>{line.item.name}{line.variantLabel ? ` · ${line.variantLabel}` : ''}</strong>
                     <span>{line.unavailable ? 'Currently Unavailable' : money(line.unitPricePaise)}</span>
@@ -1752,10 +2470,10 @@ function CartDrawer({
                 placeholder="e.g. Less spicy, no peanuts, serve starters together…"
               />
             </div>
-            <div className="cart-total"><span>Item subtotal</span><strong>{money(total)}</strong></div>
+            <div className="cart-total"><span>{t.ui.subtotal}</span><strong>{money(total)}</strong></div>
             <p className="cart-tax-note">Applicable taxes, if any, will be calculated in your final bill.</p>
             <button type="button" className="primary-button full-button" onClick={onOrder} disabled={busy || hasUnavailable}>
-              {busy ? 'Sending order…' : 'Place order'} <ArrowRight size={17} />
+              {busy ? t.ui.placingOrder : t.ui.placeOrder} <ArrowRight size={17} />
             </button>
           </>
         )}

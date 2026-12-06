@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import { BRAND_ASSETS } from '../brandConfig'
 import { BrandMark } from './BrandMark'
@@ -11,6 +11,8 @@ export function SplashScreen({
   onComplete: () => void
 }) {
   const [leaving, setLeaving] = useState(false)
+  const onCompleteRef = useRef(onComplete)
+  onCompleteRef.current = onComplete
 
   useEffect(() => {
     const prefersReduced =
@@ -21,12 +23,12 @@ export function SplashScreen({
     const finishDelay = prefersReduced ? 950 : 2750
 
     const leaveTimer = window.setTimeout(() => setLeaving(true), leaveDelay)
-    const doneTimer = window.setTimeout(() => onComplete(), finishDelay)
+    const doneTimer = window.setTimeout(() => onCompleteRef.current(), finishDelay)
     return () => {
       window.clearTimeout(leaveTimer)
       window.clearTimeout(doneTimer)
     }
-  }, [onComplete])
+  }, [])
 
   return (
     <motion.div

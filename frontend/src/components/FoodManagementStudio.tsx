@@ -179,7 +179,7 @@ export function FoodManagementStudio({
   const [previewFoodType, setPreviewFoodType] = useState<'ALL' | 'VEG' | 'NON_VEG'>('ALL')
   const [previewData, setPreviewData] = useState<MenuResponse | null>(null)
   const [menuSearch, setMenuSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'ALL' | MenuAvailabilityStatus | 'MISSING_PHOTO'>('ALL')
+  const [statusFilter, setStatusFilter] = useState<'ALL' | MenuAvailabilityStatus | 'MISSING_PHOTO' | 'NEEDS_REVIEW'>('ALL')
   const [periodFilter, setPeriodFilter] = useState<'ALL' | MealPeriodKey | 'ALL_DAY'>('ALL')
   const [categoryFilter, setCategoryFilter] = useState<number | 'ALL'>('ALL')
   const [dietFilter, setDietFilter] = useState<'ALL' | MenuFoodType>('ALL')
@@ -206,10 +206,13 @@ export function FoodManagementStudio({
   }, [menu.categories])
 
   const statusCounts = useMemo(() => {
-    const counts = { ALL: menu.items.length, AVAILABLE: 0, OUT_OF_STOCK: 0, DRAFT: 0, INACTIVE: 0, MISSING_PHOTO: 0 }
+    const counts = { ALL: menu.items.length, AVAILABLE: 0, OUT_OF_STOCK: 0, DRAFT: 0, INACTIVE: 0, MISSING_PHOTO: 0, NEEDS_REVIEW: 0 }
     for (const item of menu.items) {
       counts[item.availability_status] += 1
       if (!item.image_url) counts.MISSING_PHOTO += 1
+      if ((item.info_audit_status && item.info_audit_status !== 'COMPLETE') || !item.ingredients_verified) {
+        counts.NEEDS_REVIEW += 1
+      }
     }
     return counts
   }, [menu.items])
@@ -218,7 +221,8 @@ export function FoodManagementStudio({
     const q = menuSearch.trim().toLowerCase()
     return menu.items.filter(item => {
       if (statusFilter === 'MISSING_PHOTO' && item.image_url) return false
-      if (statusFilter !== 'ALL' && statusFilter !== 'MISSING_PHOTO' && item.availability_status !== statusFilter) return false
+      if (statusFilter === 'NEEDS_REVIEW' && !(item.info_audit_status && item.info_audit_status !== 'COMPLETE') && item.ingredients_verified) return false
+      if (statusFilter !== 'ALL' && statusFilter !== 'MISSING_PHOTO' && statusFilter !== 'NEEDS_REVIEW' && item.availability_status !== statusFilter) return false
       if (categoryFilter !== 'ALL' && item.category_id !== categoryFilter) return false
       if (dietFilter !== 'ALL' && item.food_type !== dietFilter) return false
       if (periodFilter === 'ALL_DAY' && !item.is_all_day) return false
@@ -339,6 +343,7 @@ export function FoodManagementStudio({
               ['OUT_OF_STOCK', `Unavailable (${statusCounts.OUT_OF_STOCK})`],
               ['INACTIVE', `Hidden (${statusCounts.INACTIVE})`],
               ['MISSING_PHOTO', `Photo Needed (${statusCounts.MISSING_PHOTO})`],
+              ['NEEDS_REVIEW', `Info Review (${statusCounts.NEEDS_REVIEW})`],
             ] as const).map(([key, label]) => (
               <button
                 type="button"
@@ -433,7 +438,7 @@ export function FoodManagementStudio({
               <div className="manager-preview-grid">
                 {previewData.items.map(item => (
                   <div className="preview-mini-card" key={item.id}>
-                    <div className="preview-mini-img"><FoodVisual item={item} /></div>
+                    <div className="preview-mini-img"><FoodVisual item={item} variant="mini" /></div>
                     <div>
                       <strong>{item.name}</strong>
                       <span>{item.food_type} · {money(item.price_paise)}</span>
@@ -484,6 +489,11 @@ export function FoodManagementStudio({
                   </span>
                   {item.is_chef_signature && <span className="verify-needed-pill"><Award size={11} /> Chef's Signature</span>}
                   {!item.dietary_verified && <span className="verify-needed-pill">Needs dietary verification</span>}
+                  {((item.info_audit_status && item.info_audit_status !== 'COMPLETE') || !item.ingredients_verified) && (
+                    <span className="audit-status-pill" title={item.audit_notes || 'Ingredients/recipe notes require manager verification'}>
+                      {(item.info_audit_status || 'INGREDIENTS_UNVERIFIED').replace(/_/g, ' ')}
+                    </span>
+                  )}
                 </div>
                 {item.variants && item.variants.length > 0 && (
                   <div className="manager-dish-variants">
@@ -607,6 +617,13 @@ export function MenuItemEditorModal({
   const [ingredientsText, setIngredientsText] = useState((item?.ingredients || []).join(', '))
   const [ingredientsVerified, setIngredientsVerified] = useState(Boolean(item?.ingredients_verified))
   const [allergensText, setAllergensText] = useState((item?.allergens || []).join(', '))
+  const [preparationMethod, setPreparationMethod] = useState(item?.preparation_method || '')
+  const [speciality, setSpeciality] = useState(item?.speciality || '')
+  const [accompanimentsText, setAccompanimentsText] = useState((item?.accompaniments || []).join(', '))
+  const [servingInformation, setServingInformation] = useState(item?.serving_information || '')
+  const [nutritionInformation, setNutritionInformation] = useState(item?.nutrition_information || '')
+  const [infoAuditStatus, setInfoAuditStatus] = useState(item?.info_audit_status || 'COMPLETE')
+  const [auditNotes, setAuditNotes] = useState(item?.audit_notes || '')
   const [imageUrl, setImageUrl] = useState(item?.image_url || '')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
@@ -641,6 +658,15 @@ export function MenuItemEditorModal({
       setError('Spice level must be between 0 and 5.')
       return
     }
+    for (const v of variantsDraft) {
+      if (v.label.trim() && v.priceRupees.trim() !== '') {
+        const vPaise = Math.round(Number(v.priceRupees) * 100)
+        if (!Number.isFinite(vPaise) || vPaise < 0) {
+          setError(`Enter a valid non-negative price for variant "${v.label.trim()}".`)
+          return
+        }
+      }
+    }
 
     setSaving(true)
     try {
@@ -666,6 +692,13 @@ export function MenuItemEditorModal({
         is_chef_signature: isChefSignature,
         ingredients: splitCsv(ingredientsText),
         allergens: splitCsv(allergensText),
+        preparation_method: preparationMethod.trim(),
+        speciality: speciality.trim(),
+        accompaniments: splitCsv(accompanimentsText),
+        serving_information: servingInformation.trim(),
+        nutrition_information: nutritionInformation.trim(),
+        info_audit_status: infoAuditStatus.trim() || 'COMPLETE',
+        audit_notes: auditNotes.trim(),
         image_url: imageUrl.trim() || null,
         availability_status: availabilityStatus,
         dietary_verified: dietaryVerified,
@@ -724,7 +757,7 @@ export function MenuItemEditorModal({
               {previewUrl ? (
                 <img src={previewUrl} alt="Upload preview" className="food-photo-img is-loaded" />
               ) : (
-                <FoodVisual item={{ name: name || 'New Dish', image_url: imageUrl || null, food_type: foodType }} eager />
+                <FoodVisual item={{ name: name || 'New Dish', image_url: imageUrl || null, food_type: foodType }} eager variant="detail" />
               )}
             </div>
             <div className="editor-photo-controls">
@@ -733,7 +766,16 @@ export function MenuItemEditorModal({
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={e => setSelectedFile(e.target.files?.[0] || null)}
+                  onChange={e => {
+                    const f = e.target.files?.[0] || null
+                    if (f && f.size > 5 * 1024 * 1024) {
+                      setError('Image file must be 5 MB or smaller.')
+                      setSelectedFile(null)
+                      return
+                    }
+                    setError('')
+                    setSelectedFile(f)
+                  }}
                 />
               </label>
               <label className="editor-field">Or image path / URL
@@ -837,6 +879,15 @@ export function MenuItemEditorModal({
                   onChange={e => setVariantsDraft(prev => prev.map((row, i) => (i === idx ? { ...row, priceRupees: e.target.value } : row)))}
                   placeholder="Price (₹)"
                 />
+                <label title="Default selected option">
+                  <input
+                    type="radio"
+                    name="default-variant-choice"
+                    checked={v.is_default}
+                    onChange={() => setVariantsDraft(prev => prev.map((row, i) => ({ ...row, is_default: i === idx })))}
+                  />
+                  Default
+                </label>
                 <label>
                   <input
                     type="checkbox"
@@ -849,7 +900,13 @@ export function MenuItemEditorModal({
                   type="button"
                   className="icon-danger-btn"
                   aria-label="Remove variant"
-                  onClick={() => setVariantsDraft(prev => prev.filter((_, i) => i !== idx))}
+                  onClick={() => setVariantsDraft(prev => {
+                    const next = prev.filter((_, i) => i !== idx)
+                    if (next.length > 0 && !next.some(r => r.is_default)) {
+                      next[0] = { ...next[0], is_default: true }
+                    }
+                    return next
+                  })}
                 >
                   <Trash2 size={13} />
                 </button>
@@ -871,6 +928,38 @@ export function MenuItemEditorModal({
               <input value={allergensText} onChange={e => setAllergensText(e.target.value)} placeholder="e.g. Milk, Cashews" />
             </label>
           </div>
+          <div className="editor-grid">
+            <label className="editor-field">Preparation method
+              <textarea value={preparationMethod} onChange={e => setPreparationMethod(e.target.value)} maxLength={1000} placeholder="How this item is prepared or brewed" />
+            </label>
+            <label className="editor-field">Speciality & tasting profile
+              <textarea value={speciality} onChange={e => setSpeciality(e.target.value)} maxLength={1000} placeholder="Texture, key flavour notes, or style" />
+            </label>
+          </div>
+          <div className="editor-grid">
+            <label className="editor-field">Accompaniments (comma-separated)
+              <input value={accompanimentsText} onChange={e => setAccompanimentsText(e.target.value)} placeholder="e.g. Coconut chutney, Sambar" />
+            </label>
+            <label className="editor-field">Serving information
+              <input value={servingInformation} onChange={e => setServingInformation(e.target.value)} maxLength={1000} placeholder="e.g. 2 pieces served hot" />
+            </label>
+          </div>
+          <div className="editor-grid">
+            <label className="editor-field">Nutrition overview (neutral facts only)
+              <input value={nutritionInformation} onChange={e => setNutritionInformation(e.target.value)} maxLength={1000} placeholder="e.g. Dairy and lactose if prepared with milk" />
+            </label>
+            <label className="editor-field">Information audit status
+              <select value={infoAuditStatus} onChange={e => setInfoAuditStatus(e.target.value)}>
+                <option value="COMPLETE">COMPLETE</option>
+                <option value="INGREDIENTS_UNVERIFIED">INGREDIENTS UNVERIFIED</option>
+                <option value="MANAGER_REVIEW_REQUIRED">MANAGER REVIEW REQUIRED</option>
+                <option value="MISSING_IMAGE">MISSING IMAGE</option>
+              </select>
+            </label>
+          </div>
+          <label className="editor-field">Manager / kitchen verification note
+            <input value={auditNotes} onChange={e => setAuditNotes(e.target.value)} maxLength={1000} placeholder="Optional internal verification note (never fabricated claims)" />
+          </label>
 
           {error && <p className="inline-error">{error}</p>}
 

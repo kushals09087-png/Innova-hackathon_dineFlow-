@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AlertTriangle, Check, ChefHat, Clock3, Flame, Leaf, Utensils, X } from 'lucide-react'
 import { api } from '../api'
@@ -12,6 +12,16 @@ const STATUS_DISPLAY: Record<string, string> = {
   PREPARING: 'PREPARING',
   READY: 'READY',
   COMPLETED: 'COMPLETED',
+}
+
+function formatElapsedTime(createdAtIso: string, nowMs: number): { label: string; isLong: boolean } {
+  const diffSec = Math.max(0, Math.floor((nowMs - new Date(createdAtIso).getTime()) / 1000))
+  const mins = Math.floor(diffSec / 60)
+  const secs = diffSec % 60
+  return {
+    label: mins > 0 ? `${mins}m ${secs}s elapsed` : `${secs}s elapsed`,
+    isLong: mins >= 15,
+  }
 }
 
 export function KitchenDashboard({
@@ -28,6 +38,7 @@ export function KitchenDashboard({
   const [sectionDishes, setSectionDishes] = useState<StaffKitchenMenuItem[]>([])
   const [alerts, setAlerts] = useState<MenuAvailabilityAlert[]>([])
   const [busyItemId, setBusyItemId] = useState<number | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [message, setMessage] = useState('')
   const [notice, setNotice] = useState('')
 
@@ -38,7 +49,10 @@ export function KitchenDashboard({
   const [requestNote, setRequestNote] = useState('')
   const [requestBusy, setRequestBusy] = useState(false)
 
+  const loadSeqRef = useRef(0)
+
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     try {
       const [ords, dishes, reqs, currentMe] = await Promise.all([
         api<StaffOrder[]>(`/staff/orders?section=${section}`, {}, true),
@@ -46,12 +60,15 @@ export function KitchenDashboard({
         api<MenuAvailabilityAlert[]>('/staff/menu-requests', {}, true),
         api<StaffMe>('/staff/me', {}, true),
       ])
+      if (seq !== loadSeqRef.current) return
       setOrders(ords)
       setSectionDishes(dishes)
       setAlerts(reqs)
       onSyncIdentity?.(currentMe)
     } catch (e) {
-      setMessage((e as Error).message)
+      if (seq === loadSeqRef.current) {
+        setMessage((e as Error).message)
+      }
     }
   }, [section, onSyncIdentity])
 
@@ -59,9 +76,27 @@ export function KitchenDashboard({
 
   useEffect(() => {
     void load()
-    const timer = window.setInterval(() => void load(), 4000)
-    return () => window.clearInterval(timer)
-  }, [section, refresh, load])
+    const pollMs = wsConnected ? 20_000 : 4_000
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void load()
+      }
+    }, pollMs)
+    const clock = window.setInterval(() => setNowMs(Date.now()), 10_000)
+    return () => {
+      window.clearInterval(timer)
+      window.clearInterval(clock)
+    }
+  }, [section, refresh, load, wsConnected])
+
+  useEffect(() => {
+    if (!requestTarget) return
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setRequestTarget(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [requestTarget])
 
   const updateItem = async (id: number, status: string) => {
     setBusyItemId(id)
@@ -179,11 +214,11 @@ export function KitchenDashboard({
                       </button>
                     )}
                     {item.status === 'READY' && (
-                      <button type="button" className="ready-label" disabled={busyItemId === item.id} onClick={() => void updateItem(item.id, 'COMPLETED')}>
-                        <Check size={14} /> Complete
-                      </button>
+                      <span className="ready-label kitchen-handed-pill">
+                        <Check size={14} /> Ready · Sent to Waiter
+                      </span>
                     )}
-                    {item.status === 'COMPLETED' && <span className="ready-label"><Check size={14} /> Completed</span>}
+                    {item.status === 'COMPLETED' && <span className="ready-label"><Check size={14} /> Delivered</span>}
                     <button
                       type="button"
                       className="kitchen-alert-mini-btn"
@@ -196,7 +231,13 @@ export function KitchenDashboard({
                 </div>
               ))}
             </div>
-            <div className="kitchen-order-foot"><Clock3 size={14} /> {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+            <div className="kitchen-order-foot">
+              <span><Clock3 size={14} /> {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+              {(() => {
+                const elapsed = formatElapsedTime(order.created_at, nowMs)
+                return <strong className={`kitchen-elapsed-pill ${elapsed.isLong ? 'long' : ''}`}>{elapsed.label}</strong>
+              })()}
+            </div>
           </article>
         ))}
       </div>

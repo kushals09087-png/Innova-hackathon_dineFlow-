@@ -1,9 +1,10 @@
+import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import func
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -19,6 +20,8 @@ from ..meal_periods import (
     serialise_period,
     validate_timezone,
 )
+from ..pulse import compute_restaurant_pulse
+from ..response_cache import bump_restaurant_menu_version
 from ..models import (
     CustomerOrder,
     DiningSession,
@@ -36,7 +39,8 @@ from ..models import (
     ServiceRequest,
     StaffUser,
 )
-from ..realtime import staff_hub
+from ..rate_limit import client_ip, rate_limiter
+from ..realtime import customer_hub, staff_hub
 from ..schemas import (
     AvailabilityUpdateIn,
     CategoryCreateIn,
@@ -57,6 +61,8 @@ from ..schemas import (
     TaxConfigUpdateIn,
 )
 from ..security import hash_password
+from ..voice.narration import DishNarrationService
+from ..voice.prewarm import schedule_dish_revalidation
 from .public import UPLOAD_ROOT, _parse_json_list, serialise_public_menu_item
 
 router = APIRouter(prefix="/manager", tags=["manager"])
@@ -88,6 +94,15 @@ def _serialise_manager_item(item: MenuItem) -> dict:
         "is_chef_signature": bool(item.is_chef_signature),
         "ingredients": _parse_json_list(item.ingredients),
         "allergens": _parse_json_list(item.allergens),
+        "preparation_method": item.preparation_method or "",
+        "speciality": item.speciality or "",
+        "accompaniments": _parse_json_list(item.accompaniments),
+        "serving_information": item.serving_information or "",
+        "nutrition_information": item.nutrition_information or "",
+        "portion_options": [v.label for v in (item.variants or [])],
+        "description_version": int(getattr(item, "description_version", 1) or 1),
+        "info_audit_status": item.info_audit_status or "COMPLETE",
+        "audit_notes": item.audit_notes or "",
         "image_url": item.image_url,
         "average_rating": item.average_rating / 100,
         "review_count": item.review_count,
@@ -339,7 +354,7 @@ def create_staff_user(
 
 
 @router.patch("/staff/{staff_id}/active")
-def manager_set_staff_active(
+async def manager_set_staff_active(
     staff_id: int,
     payload: StaffActiveUpdateIn,
     actor: Actor = Depends(require_roles("MANAGER")),
@@ -354,6 +369,8 @@ def manager_set_staff_active(
     if not payload.is_active:
         user.is_on_duty = False
     db.commit()
+    if not payload.is_active:
+        await staff_hub.close_staff(actor.restaurant_id, user.id)
     return {"id": user.id, "is_active": user.is_active, "is_on_duty": user.is_on_duty}
 
 
@@ -378,6 +395,8 @@ async def manager_set_staff_duty(
         {"type": "WAITER_DUTY_UPDATED", "waiter_id": user.id, "is_on_duty": user.is_on_duty},
         roles={"MANAGER", "WAITER"},
     )
+    if not user.is_on_duty:
+        await staff_hub.close_staff(actor.restaurant_id, user.id)
     return {"id": user.id, "is_on_duty": user.is_on_duty}
 
 
@@ -387,7 +406,9 @@ def get_meal_schedule(actor: Actor = Depends(require_roles("MANAGER")), db: Sess
     if not restaurant:
         raise HTTPException(status_code=404, detail="Restaurant not found")
     window = resolve_menu_window(db, restaurant)
-    db.commit()
+    if db.new or db.dirty:
+        db.commit()
+        bump_restaurant_menu_version(actor.restaurant_id)
     return {
         "timezone": window.timezone,
         "current_time_iso": window.local_now.isoformat(),
@@ -458,6 +479,7 @@ def update_meal_schedule(
             row.tagline = tagline
 
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     window = resolve_menu_window(db, restaurant)
     return {
         "timezone": window.timezone,
@@ -475,13 +497,19 @@ def list_menu(
 ):
     restaurant = db.get(Restaurant, actor.restaurant_id)
     window = resolve_menu_window(db, restaurant)
-    db.commit()
+    if db.new or db.dirty:
+        db.commit()
 
     cats = db.query(MenuCategory).filter_by(restaurant_id=actor.restaurant_id).order_by(MenuCategory.display_order).all()
-    item_query = db.query(MenuItem).options(selectinload(MenuItem.variants)).filter_by(restaurant_id=actor.restaurant_id)
+    item_query = (
+        db.query(MenuItem)
+        .options(selectinload(MenuItem.variants))
+        .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
+        .filter(MenuItem.restaurant_id == actor.restaurant_id)
+    )
     if not include_archived:
         item_query = item_query.filter(MenuItem.is_archived.is_(False))
-    items = item_query.order_by(MenuCategory.display_order, MenuItem.name).all() if False else item_query.order_by(MenuItem.id).all()
+    items = item_query.order_by(MenuCategory.display_order, MenuItem.id).all()
     return {
         "timezone": window.timezone,
         "current_time_iso": window.local_now.isoformat(),
@@ -510,7 +538,8 @@ def preview_menu_for_period(
 ):
     restaurant = db.get(Restaurant, actor.restaurant_id)
     window = resolve_menu_window(db, restaurant)
-    db.commit()
+    if db.new or db.dirty:
+        db.commit()
 
     target_period = next((p for p in window.all_periods if p.period_key == period), None)
     if not target_period:
@@ -585,6 +614,7 @@ def create_category(
     )
     db.add(category)
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(category)
     return {
         "id": category.id,
@@ -621,6 +651,7 @@ def update_category(
     if payload.is_active is not None:
         category.is_active = payload.is_active
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     return {
         "id": category.id,
         "name": category.name,
@@ -679,6 +710,7 @@ def create_menu_item(
 
     ingredients_clean = [s.strip() for s in payload.ingredients if s.strip()]
     allergens_clean = [s.strip() for s in payload.allergens if s.strip()]
+    accompaniments_clean = [s.strip() for s in payload.accompaniments if s.strip()]
     base_slug = (payload.slug or "").strip().lower()
     if not base_slug:
         import re as _re
@@ -705,6 +737,14 @@ def create_menu_item(
         is_chef_signature=payload.is_chef_signature,
         ingredients=json.dumps(ingredients_clean),
         allergens=json.dumps(allergens_clean),
+        preparation_method=payload.preparation_method.strip(),
+        speciality=payload.speciality.strip(),
+        accompaniments=json.dumps(accompaniments_clean),
+        serving_information=payload.serving_information.strip(),
+        nutrition_information=payload.nutrition_information.strip(),
+        description_version=1,
+        info_audit_status=payload.info_audit_status.strip() or "COMPLETE",
+        audit_notes=payload.audit_notes.strip(),
         image_url=payload.image_url,
         availability_status=target_status,
         is_available=target_status == "AVAILABLE",
@@ -731,6 +771,7 @@ def create_menu_item(
         details=f"Category: {category.name} | {item.food_type} | {price_desc} | Status: {item.availability_status}",
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(item)
     return _serialise_manager_item(item)
 
@@ -798,7 +839,48 @@ def update_menu_item(
         item.ingredients = json.dumps([s.strip() for s in payload.ingredients if s.strip()])
     if payload.allergens is not None:
         item.allergens = json.dumps([s.strip() for s in payload.allergens if s.strip()])
+    if payload.preparation_method is not None:
+        item.preparation_method = payload.preparation_method.strip()
+    if payload.speciality is not None:
+        item.speciality = payload.speciality.strip()
+    if payload.accompaniments is not None:
+        item.accompaniments = json.dumps([s.strip() for s in payload.accompaniments if s.strip()])
+    if payload.serving_information is not None:
+        item.serving_information = payload.serving_information.strip()
+    if payload.nutrition_information is not None:
+        item.nutrition_information = payload.nutrition_information.strip()
+    if payload.info_audit_status is not None:
+        item.info_audit_status = payload.info_audit_status.strip() or item.info_audit_status
+    if payload.audit_notes is not None:
+        item.audit_notes = payload.audit_notes.strip()
+    if any(
+        val is not None
+        for val in (
+            payload.name,
+            payload.description,
+            payload.chef_description,
+            payload.price_paise,
+            payload.spice_level,
+            payload.spice_profile,
+            payload.ingredients,
+            payload.allergens,
+            payload.preparation_method,
+            payload.speciality,
+            payload.accompaniments,
+            payload.serving_information,
+            payload.nutrition_information,
+            payload.variants,
+        )
+    ) or payload.clear_price or payload.clear_spice_level:
+        item.description_version = int(getattr(item, "description_version", 1) or 1) + 1
     if payload.clear_image_url:
+        previous_prefix = f"/api/public/media/{actor.restaurant_id}/"
+        if item.image_url and item.image_url.startswith(previous_prefix):
+            old_name = item.image_url.removeprefix(previous_prefix)
+            rest_dir = (UPLOAD_ROOT / str(actor.restaurant_id)).resolve()
+            old_path = (rest_dir / old_name).resolve()
+            if old_path.parent == rest_dir and old_path.is_file():
+                old_path.unlink(missing_ok=True)
         item.image_url = None
     elif payload.image_url is not None:
         item.image_url = payload.image_url
@@ -832,7 +914,9 @@ def update_menu_item(
     )
 
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(item)
+    schedule_dish_revalidation(actor.restaurant_id, item.id)
     return _serialise_manager_item(item)
 
 
@@ -887,7 +971,9 @@ def set_item_availability(
         details=f"{old_status} -> {target_status}",
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(item)
+    schedule_dish_revalidation(actor.restaurant_id, item.id)
     return _serialise_manager_item(item)
 
 
@@ -919,6 +1005,8 @@ def archive_menu_item(
         details="Archived from active menus while preserving order history",
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
+    DishNarrationService().invalidate_dish(item.id)
     return {"id": item.id, "is_archived": True, "message": f"{item.name} has been removed from the active menu"}
 
 
@@ -956,6 +1044,7 @@ def restore_menu_item(
         details=f"Restored to {next_status}",
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(item)
     return _serialise_manager_item(item)
 
@@ -976,11 +1065,13 @@ def list_menu_audit_logs(
 
 @router.post("/menu/items/{item_id}/image")
 async def upload_menu_item_image(
+    request: Request,
     item_id: int,
     file: UploadFile = File(...),
     actor: Actor = Depends(require_roles("MANAGER", "CASHIER")),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"upload-image:{actor.subject_id}:{client_ip(request)}", limit=30, window_seconds=60)
     item = db.query(MenuItem).filter_by(
         id=item_id, restaurant_id=actor.restaurant_id, is_archived=False
     ).first()
@@ -998,20 +1089,48 @@ async def upload_menu_item_image(
         raise HTTPException(status_code=422, detail="Upload a valid JPEG, PNG, or WebP photograph")
 
     restaurant_dir = (UPLOAD_ROOT / str(actor.restaurant_id)).resolve()
-    restaurant_dir.mkdir(parents=True, exist_ok=True)
     safe_name = f"{uuid4().hex}.{ext}"
     destination = (restaurant_dir / safe_name).resolve()
     if destination.parent != restaurant_dir:
         raise HTTPException(status_code=400, detail="Invalid upload destination")
 
-    destination.write_bytes(raw)
-
     previous_prefix = f"/api/public/media/{actor.restaurant_id}/"
-    if item.image_url and item.image_url.startswith(previous_prefix):
-        old_name = item.image_url.removeprefix(previous_prefix)
-        old_path = (restaurant_dir / old_name).resolve()
-        if old_path.parent == restaurant_dir and old_path.is_file() and old_path != destination:
-            old_path.unlink(missing_ok=True)
+    old_image_url = item.image_url
+
+    def _optimize_and_write() -> None:
+        restaurant_dir.mkdir(parents=True, exist_ok=True)
+        raw_to_save = raw
+        if len(raw) > 120_000:
+            try:
+                from io import BytesIO
+                from PIL import Image, ImageOps
+
+                with Image.open(BytesIO(raw)) as uploaded_im:
+                    fitted = ImageOps.contain(ImageOps.exif_transpose(uploaded_im), (1080, 810), method=Image.Resampling.LANCZOS)
+                    buf = BytesIO()
+                    if ext == "webp":
+                        fitted.convert("RGB").save(buf, format="WEBP", quality=82, method=6)
+                    elif ext == "png":
+                        fitted.save(buf, format="PNG", optimize=True)
+                    else:
+                        fitted.convert("RGB").save(buf, format="JPEG", quality=82, optimize=True)
+                    candidate = buf.getvalue()
+                    if 0 < len(candidate) < len(raw):
+                        raw_to_save = candidate
+            except Exception:
+                raw_to_save = raw
+
+        tmp_dest = destination.with_suffix(f"{destination.suffix}.tmp")
+        tmp_dest.write_bytes(raw_to_save)
+        tmp_dest.replace(destination)
+
+        if old_image_url and old_image_url.startswith(previous_prefix):
+            old_name = old_image_url.removeprefix(previous_prefix)
+            old_path = (restaurant_dir / old_name).resolve()
+            if old_path.parent == restaurant_dir and old_path.is_file() and old_path != destination:
+                old_path.unlink(missing_ok=True)
+
+    await asyncio.to_thread(_optimize_and_write)
 
     item.image_url = f"{previous_prefix}{safe_name}"
     actor_user = db.get(StaffUser, actor.subject_id)
@@ -1026,6 +1145,7 @@ async def upload_menu_item_image(
         details="Uploaded new dish photograph",
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(item)
     return {"id": item.id, "image_url": item.image_url}
 
@@ -1088,7 +1208,7 @@ async def close_table_session(
     ).count()
     open_requests = db.query(ServiceRequest).filter(
         ServiceRequest.session_id == session.id,
-        ServiceRequest.status.in_(["PENDING", "ACCEPTED"]),
+        ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]),
     ).count()
     if unsettled_orders or open_requests:
         raise HTTPException(
@@ -1103,6 +1223,7 @@ async def close_table_session(
         {"type": "SESSION_CLOSED", "session_id": session.id, "table_number": table.table_number},
         roles={"WAITER", "MANAGER"},
     )
+    await customer_hub.close_session(session.id)
     return {"session_id": session.id, "status": session.status, "message": f"Table {table.table_number} session closed"}
 
 
@@ -1157,6 +1278,7 @@ async def update_restaurant_profile(
         ),
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(restaurant)
 
     await staff_hub.broadcast(
@@ -1184,17 +1306,42 @@ async def update_restaurant_profile(
 @router.get("/reports")
 def get_restaurant_reports(actor: Actor = Depends(require_roles("MANAGER")), db: Session = Depends(get_db)):
     rid = actor.restaurant_id
-    orders = db.query(CustomerOrder).filter_by(restaurant_id=rid).all()
-    total_orders = len(orders)
-    cancelled_orders = sum(1 for o in orders if o.status == "CANCELLED")
-    completed_orders = sum(1 for o in orders if o.status in ("SERVED", "COMPLETED"))
+    order_agg = (
+        db.query(
+            func.count(CustomerOrder.id),
+            func.coalesce(func.sum(case((CustomerOrder.status == "CANCELLED", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((CustomerOrder.status.in_(("SERVED", "COMPLETED")), 1), else_=0)), 0),
+            func.coalesce(
+                func.sum(case((CustomerOrder.status != "CANCELLED", CustomerOrder.total_paise), else_=0)),
+                0,
+            ),
+        )
+        .filter(CustomerOrder.restaurant_id == rid)
+        .one()
+    )
+    total_orders = int(order_agg[0] or 0)
+    cancelled_orders = int(order_agg[1] or 0)
+    completed_orders = int(order_agg[2] or 0)
     open_orders = total_orders - cancelled_orders - completed_orders
-    gross_order_value_paise = sum(int(o.total_paise) for o in orders if o.status != "CANCELLED")
+    gross_order_value_paise = int(order_agg[3] or 0)
 
-    invoices = db.query(Invoice).filter(Invoice.restaurant_id == rid, Invoice.payment_status != "VOID").all()
-    paid_revenue_paise = sum(int(inv.total_paise) for inv in invoices if inv.payment_status == "PAID")
-    pending_revenue_paise = sum(int(inv.total_paise) for inv in invoices if inv.payment_status in ("PENDING", "PARTIAL"))
-    total_tax_paise = sum(int(inv.cgst_paise + inv.sgst_paise) for inv in invoices)
+    invoice_agg = (
+        db.query(
+            func.count(Invoice.id),
+            func.coalesce(func.sum(case((Invoice.payment_status == "PAID", Invoice.total_paise), else_=0)), 0),
+            func.coalesce(
+                func.sum(case((Invoice.payment_status.in_(("PENDING", "PARTIAL")), Invoice.total_paise), else_=0)),
+                0,
+            ),
+            func.coalesce(func.sum(Invoice.cgst_paise + Invoice.sgst_paise), 0),
+        )
+        .filter(Invoice.restaurant_id == rid, Invoice.payment_status != "VOID")
+        .one()
+    )
+    invoices_count = int(invoice_agg[0] or 0)
+    paid_revenue_paise = int(invoice_agg[1] or 0)
+    pending_revenue_paise = int(invoice_agg[2] or 0)
+    total_tax_paise = int(invoice_agg[3] or 0)
 
     top_rows = (
         db.query(
@@ -1229,7 +1376,7 @@ def get_restaurant_reports(actor: Actor = Depends(require_roles("MANAGER")), db:
         "completed_orders": completed_orders,
         "cancelled_orders": cancelled_orders,
         "gross_order_value_paise": gross_order_value_paise,
-        "invoices_count": len(invoices),
+        "invoices_count": invoices_count,
         "paid_revenue_paise": paid_revenue_paise,
         "pending_revenue_paise": pending_revenue_paise,
         "total_tax_collected_paise": total_tax_paise,
@@ -1263,3 +1410,22 @@ def list_manager_customer_reviews(actor: Actor = Depends(require_roles("MANAGER"
         }
         for review, dish_name, food_type in rows
     ]
+
+
+@router.get("/pulse")
+def get_dineflow_pulse(
+    range: str = Query(default="7d", pattern="^(today|7d|30d|custom)$"),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    period: str = Query(default="ALL"),
+    actor: Actor = Depends(require_roles("MANAGER")),
+    db: Session = Depends(get_db),
+):
+    return compute_restaurant_pulse(
+        db=db,
+        restaurant_id=actor.restaurant_id,
+        range_key=range,
+        start_date=start_date,
+        end_date=end_date,
+        period_filter=period,
+    )

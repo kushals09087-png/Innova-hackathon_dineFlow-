@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AlertTriangle, BarChart3, BellRing, Building2, Check, Clock3, Edit3,
+  Activity, AlertTriangle, BarChart3, BellRing, Building2, Check, Clock3, Edit3,
   MessageSquareText, Plus, QrCode, ShieldCheck, Star, Users, Utensils, X,
 } from 'lucide-react'
 import { api, money } from '../api'
@@ -10,10 +10,11 @@ import type {
   MealPeriodKey, MenuAuditLogEntry, MenuAvailabilityAlert,
   RestaurantProfile, ServiceRequest, StaffMe, StaffOrder, TaxConfig,
 } from '../types'
+import { DineFlowPulsePanel } from './DineFlowPulsePanel'
 import { FoodManagementStudio, MenuAlertsAndAuditPanel, StatCard } from './FoodManagementStudio'
 import { useStaffRealtime } from './staffRealtime'
 
-type ManagerSection = 'overview' | 'profile' | 'food' | 'schedules' | 'team' | 'reports'
+type ManagerSection = 'overview' | 'pulse' | 'profile' | 'food' | 'schedules' | 'team' | 'reports'
 
 export function ManagerDashboard({
   me,
@@ -53,6 +54,7 @@ export function ManagerDashboard({
   const [reviews, setReviews] = useState<CustomerReviewFeedItem[]>([])
   const [scheduleTz, setScheduleTz] = useState('Asia/Kolkata')
   const [schedulePeriods, setSchedulePeriods] = useState<MealPeriodConfig[]>([])
+  const [editingSchedule, setEditingSchedule] = useState(false)
   const [scheduleSaving, setScheduleSaving] = useState(false)
 
   const [requests, setRequests] = useState<ServiceRequest[]>([])
@@ -65,6 +67,7 @@ export function ManagerDashboard({
     cgst_rate_percent: '2.50',
     sgst_rate_percent: '2.50',
   })
+  const [editingTax, setEditingTax] = useState(false)
   const [taxSaving, setTaxSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [notice, setNotice] = useState('')
@@ -80,60 +83,95 @@ export function ManagerDashboard({
   const [newStaffPassword, setNewStaffPassword] = useState('')
   const [newStaffRole, setNewStaffRole] = useState<'WAITER' | 'CASHIER' | 'KITCHEN' | 'MANAGER'>('WAITER')
 
-  const load = useCallback(async () => {
+  const activeSectionRef = useRef<ManagerSection>(activeSection)
+  activeSectionRef.current = activeSection
+  const hasHydratedRef = useRef(false)
+
+  const load = useCallback(async (background = false) => {
+    const fullSync = !background || !hasHydratedRef.current
+    const sec = activeSectionRef.current
     try {
       const [o, prof, s, t, m, al, logs, tax, reqs, ords, rep, revs, currentMe] = await Promise.all([
         api<ManagerOverview>('/manager/overview', {}, true),
-        api<RestaurantProfile>('/manager/restaurant-profile', {}, true),
-        api<ManagerStaffMember[]>('/manager/staff', {}, true),
-        api<ManagerTable[]>('/manager/tables', {}, true),
-        api<ManagerMenuResponse>(`/manager/menu?include_archived=${includeArchived}`, {}, true),
+        fullSync || sec === 'profile' ? api<RestaurantProfile>('/manager/restaurant-profile', {}, true) : Promise.resolve(null),
+        fullSync || sec === 'team' ? api<ManagerStaffMember[]>('/manager/staff', {}, true) : Promise.resolve(null),
+        fullSync || sec === 'team' ? api<ManagerTable[]>('/manager/tables', {}, true) : Promise.resolve(null),
+        fullSync || sec === 'food' || sec === 'schedules'
+          ? api<ManagerMenuResponse>(`/manager/menu?include_archived=${includeArchived}`, {}, true)
+          : Promise.resolve(null),
         api<MenuAvailabilityAlert[]>('/staff/menu-requests', {}, true),
-        api<MenuAuditLogEntry[]>('/manager/menu/audit-logs', {}, true),
-        api<TaxConfig>('/manager/tax-config', {}, true),
+        fullSync || sec === 'food' ? api<MenuAuditLogEntry[]>('/manager/menu/audit-logs', {}, true) : Promise.resolve(null),
+        fullSync || sec === 'profile' ? api<TaxConfig>('/manager/tax-config', {}, true) : Promise.resolve(null),
         api<ServiceRequest[]>('/staff/service-requests', {}, true),
         api<StaffOrder[]>('/staff/orders', {}, true),
-        api<ManagerReport>('/manager/reports', {}, true),
-        api<CustomerReviewFeedItem[]>('/manager/reviews', {}, true),
-        api<StaffMe>('/staff/me', {}, true),
+        fullSync || sec === 'reports' || sec === 'overview' ? api<ManagerReport>('/manager/reports', {}, true) : Promise.resolve(null),
+        fullSync || sec === 'reports' ? api<CustomerReviewFeedItem[]>('/manager/reviews', {}, true) : Promise.resolve(null),
+        fullSync ? api<StaffMe>('/staff/me', {}, true) : Promise.resolve(null),
       ])
+      hasHydratedRef.current = true
       setOverview(o)
-      setProfile(prof)
-      if (!editingProfile) {
-        setProfileName(prof.name)
-        setProfileDisplayName(prof.display_name)
-        setProfileTagline(prof.tagline || '')
-        setHideUnavailableItems(Boolean(prof.hide_unavailable_items))
+      if (prof) {
+        setProfile(prof)
+        if (!editingProfile) {
+          setProfileName(prof.name)
+          setProfileDisplayName(prof.display_name)
+          setProfileTagline(prof.tagline || '')
+          setHideUnavailableItems(Boolean(prof.hide_unavailable_items))
+        }
       }
-      setStaff(s)
-      setTables(t)
-      setMenu(m)
+      if (s) setStaff(s)
+      if (t) setTables(t)
+      if (m) {
+        setMenu(m)
+        if (!editingSchedule) {
+          setScheduleTz(m.timezone || 'Asia/Kolkata')
+          setSchedulePeriods(m.periods || [])
+        }
+      }
       setAlerts(al)
-      setAuditLogs(logs)
-      setReports(rep)
-      setReviews(revs)
-      setScheduleTz(m.timezone || 'Asia/Kolkata')
-      setSchedulePeriods(m.periods || [])
+      if (logs) setAuditLogs(logs)
+      if (rep) setReports(rep)
+      if (revs) setReviews(revs)
       setRequests(reqs)
       setOrders(ords)
-      setTaxConfig({
-        ...tax,
-        cgst_rate_percent: (tax.cgst_rate_bps / 100).toFixed(2),
-        sgst_rate_percent: (tax.sgst_rate_bps / 100).toFixed(2),
-      })
-      onSyncIdentity?.(currentMe)
+      if (tax && !editingTax) {
+        setTaxConfig({
+          ...tax,
+          cgst_rate_percent: (tax.cgst_rate_bps / 100).toFixed(2),
+          sgst_rate_percent: (tax.sgst_rate_bps / 100).toFixed(2),
+        })
+      }
+      if (currentMe) onSyncIdentity?.(currentMe)
     } catch (e) {
       setMessage((e as Error).message)
     }
-  }, [includeArchived, editingProfile, onSyncIdentity])
+  }, [includeArchived, editingProfile, editingSchedule, editingTax, onSyncIdentity])
 
-  const wsConnected = useStaffRealtime(me.restaurant_id, true, load)
+  const loadBackground = useCallback(() => {
+    void load(true)
+  }, [load])
+
+  const wsConnected = useStaffRealtime(me.restaurant_id, true, loadBackground)
 
   useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => void load(), 7000)
+    void load(false)
+  }, [refresh, includeArchived, load])
+
+  useEffect(() => {
+    if (hasHydratedRef.current && activeSection !== 'overview') {
+      void load(true)
+    }
+  }, [activeSection, load])
+
+  useEffect(() => {
+    const pollMs = wsConnected ? 30_000 : 7_000
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void load(true)
+      }
+    }, pollMs)
     return () => window.clearInterval(timer)
-  }, [refresh, load])
+  }, [load, wsConnected])
 
   const saveProfile = async () => {
     setProfileSaving(true)
@@ -284,10 +322,25 @@ export function ManagerDashboard({
     key: MealPeriodKey,
     patch: Partial<Pick<MealPeriodConfig, 'start_time' | 'end_time' | 'heading' | 'tagline' | 'is_active'>>,
   ) => {
+    setEditingSchedule(true)
     setSchedulePeriods(prev => prev.map(p => (p.period_key === key ? { ...p, ...patch } : p)))
   }
 
   const saveMealSchedule = async () => {
+    const parseMinutes = (hhmm: string) => {
+      if (hhmm === '24:00') return 1440
+      const [h, m] = hhmm.split(':').map(Number)
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1
+    }
+    for (const p of schedulePeriods) {
+      if (!p.is_active) continue
+      const sMin = parseMinutes(p.start_time)
+      const eMin = parseMinutes(p.end_time)
+      if (sMin < 0 || eMin <= 0 || sMin >= eMin) {
+        setMessage(`${p.label}: Start time must be strictly before end time.`)
+        return
+      }
+    }
     setScheduleSaving(true)
     setMessage('')
     setNotice('')
@@ -308,6 +361,7 @@ export function ManagerDashboard({
       }, true)
       setScheduleTz(saved.timezone)
       setSchedulePeriods(saved.periods)
+      setEditingSchedule(false)
       setNotice('Dining period schedule and timezone saved.')
       await load()
     } catch (e) {
@@ -342,7 +396,9 @@ export function ManagerDashboard({
         cgst_rate_percent: (saved.cgst_rate_bps / 100).toFixed(2),
         sgst_rate_percent: (saved.sgst_rate_bps / 100).toFixed(2),
       })
+      setEditingTax(false)
       setNotice('Tax configuration saved. Verify applicable rates with your accountant before live billing.')
+      await load()
     } catch (e) {
       setMessage((e as Error).message)
     } finally {
@@ -371,6 +427,7 @@ export function ManagerDashboard({
       <div className="manager-nav-tabs">
         {([
           ['overview', 'Live Operations', <Utensils key="o" size={14} />],
+          ['pulse', 'DineFlow Pulse', <Activity key="pulse" size={14} />],
           ['profile', 'Restaurant Profile', <Building2 key="p" size={14} />],
           ['food', `Food & Alerts${pendingAlertsCount ? ` (${pendingAlertsCount})` : ''}`, <AlertTriangle key="f" size={14} />],
           ['schedules', 'Schedules & GST', <Clock3 key="s" size={14} />],
@@ -438,7 +495,13 @@ export function ManagerDashboard({
                       <strong>Table {req.table_number}</strong>
                       <span>{req.request_type.replace(/_/g, ' ')} · {new Date(req.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                       {req.note && <small>{req.note}</small>}
-                      <em>{req.status === 'PENDING' ? 'Pending response' : `Accepted${req.assigned_waiter ? ` by ${req.assigned_waiter}` : ''}`}</em>
+                      <em>
+                        {req.status === 'PENDING'
+                          ? 'Pending response'
+                          : req.status === 'IN_PROGRESS'
+                            ? `In progress${req.assigned_waiter ? ` · ${req.assigned_waiter}` : ''}`
+                            : `Accepted${req.assigned_waiter ? ` by ${req.assigned_waiter}` : ''}`}
+                      </em>
                     </div>
                     <div className="request-actions">
                       <button type="button" className="complete-button" onClick={() => void resolveServiceRequest(req.id)}>
@@ -577,7 +640,10 @@ export function ManagerDashboard({
                   Timezone
                   <input
                     value={scheduleTz}
-                    onChange={e => setScheduleTz(e.target.value)}
+                    onChange={e => {
+                      setEditingSchedule(true)
+                      setScheduleTz(e.target.value)
+                    }}
                     list="dineflow-timezones"
                     placeholder="Asia/Kolkata"
                   />
@@ -635,13 +701,13 @@ export function ManagerDashboard({
             </div>
             <p>Set CGST and SGST percentages applied to digital bills and cashier invoices. Historical finalized invoices remain unchanged.</p>
             <div className="tax-config-fields">
-              <label>CGST (%)<input type="number" min="0" max="28" step="0.01" value={taxConfig.cgst_rate_percent ?? '0.00'} onChange={e => setTaxConfig(current => ({ ...current, cgst_rate_percent: e.target.value }))} /></label>
-              <label>SGST (%)<input type="number" min="0" max="28" step="0.01" value={taxConfig.sgst_rate_percent ?? '0.00'} onChange={e => setTaxConfig(current => ({ ...current, sgst_rate_percent: e.target.value }))} /></label>
+              <label>CGST (%)<input type="number" min="0" max="28" step="0.01" value={taxConfig.cgst_rate_percent ?? '0.00'} onChange={e => { setEditingTax(true); setTaxConfig(current => ({ ...current, cgst_rate_percent: e.target.value })) }} /></label>
+              <label>SGST (%)<input type="number" min="0" max="28" step="0.01" value={taxConfig.sgst_rate_percent ?? '0.00'} onChange={e => { setEditingTax(true); setTaxConfig(current => ({ ...current, sgst_rate_percent: e.target.value })) }} /></label>
               <label className="tax-inclusive-toggle">
                 <input
                   type="checkbox"
                   checked={Boolean(taxConfig.tax_inclusive)}
-                  onChange={e => setTaxConfig(current => ({ ...current, tax_inclusive: e.target.checked }))}
+                  onChange={e => { setEditingTax(true); setTaxConfig(current => ({ ...current, tax_inclusive: e.target.checked })) }}
                 />
                 Menu prices are GST-inclusive
               </label>
@@ -739,6 +805,8 @@ export function ManagerDashboard({
           </section>
         </div>
       )}
+
+      {activeSection === 'pulse' && <DineFlowPulsePanel refresh={refresh} />}
 
       {activeSection === 'reports' && (
         <div className="staff-two-col">

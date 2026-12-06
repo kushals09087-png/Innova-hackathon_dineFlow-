@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, Check, CreditCard, Download, Edit3, Printer,
   ReceiptText, Search, Split, Utensils, X,
@@ -48,7 +48,10 @@ export function CashierDashboard({
   // Billing search & builder state
   const [orderSearch, setOrderSearch] = useState('')
   const [invoiceSearch, setInvoiceSearch] = useState('')
+  const [debouncedOrderSearch, setDebouncedOrderSearch] = useState('')
+  const [debouncedInvoiceSearch, setDebouncedInvoiceSearch] = useState('')
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'ALL' | 'PENDING' | 'PARTIAL' | 'PAID'>('ALL')
+  const orderTableMapRef = useRef<Record<number, string>>({})
   const [selectedOrderIds, setSelectedOrderIds] = useState<number[]>([])
   const [discountRupees, setDiscountRupees] = useState('')
   const [discountLabel, setDiscountLabel] = useState('')
@@ -65,15 +68,25 @@ export function CashierDashboard({
   const [creatingInvoice, setCreatingInvoice] = useState(false)
   const [activeInvoice, setActiveInvoice] = useState<Invoice | null>(null)
 
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedOrderSearch(orderSearch.trim()), 260)
+    return () => window.clearTimeout(t)
+  }, [orderSearch])
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedInvoiceSearch(invoiceSearch.trim()), 260)
+    return () => window.clearTimeout(t)
+  }, [invoiceSearch])
+
   const load = useCallback(async () => {
     try {
       const [m, reqs, logs, bOrders, invs, taxCfg, currentMe] = await Promise.all([
         api<ManagerMenuResponse>(`/manager/menu?include_archived=${includeArchived}`, {}, true),
         api<MenuAvailabilityAlert[]>('/staff/menu-requests', {}, true),
         api<MenuAuditLogEntry[]>('/manager/menu/audit-logs', {}, true),
-        api<BillableOrder[]>(`/billing/orders?q=${encodeURIComponent(orderSearch.trim())}`, {}, true),
+        api<BillableOrder[]>(`/billing/orders?q=${encodeURIComponent(debouncedOrderSearch)}`, {}, true),
         api<Invoice[]>(
-          `/billing/invoices?q=${encodeURIComponent(invoiceSearch.trim())}${invoiceStatusFilter !== 'ALL' ? `&payment_status=${invoiceStatusFilter}` : ''}`,
+          `/billing/invoices?q=${encodeURIComponent(debouncedInvoiceSearch)}${invoiceStatusFilter !== 'ALL' ? `&payment_status=${invoiceStatusFilter}` : ''}`,
           {},
           true,
         ),
@@ -83,22 +96,31 @@ export function CashierDashboard({
       setMenu(m)
       setAlerts(reqs)
       setAuditLogs(logs)
+      bOrders.forEach(o => {
+        orderTableMapRef.current[o.id] = o.table_number
+      })
       setBillableOrders(bOrders)
       setInvoices(invs)
+      setActiveInvoice(prev => (prev ? invs.find(i => i.id === prev.id) ?? prev : null))
       setTaxInfo(taxCfg)
       onSyncIdentity?.(currentMe)
     } catch (e) {
       setMessage((e as Error).message)
     }
-  }, [includeArchived, orderSearch, invoiceSearch, invoiceStatusFilter, onSyncIdentity])
+  }, [includeArchived, debouncedOrderSearch, debouncedInvoiceSearch, invoiceStatusFilter, onSyncIdentity])
 
   const wsConnected = useStaffRealtime(me.restaurant_id, true, load)
 
   useEffect(() => {
     void load()
-    const timer = window.setInterval(() => void load(), 6000)
+    const pollMs = wsConnected ? 25_000 : 6_000
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void load()
+      }
+    }, pollMs)
     return () => window.clearInterval(timer)
-  }, [refresh, load])
+  }, [refresh, load, wsConnected])
 
   const selectedOrders = useMemo(
     () => billableOrders.filter(o => selectedOrderIds.includes(o.id) && !o.is_billed),
@@ -134,7 +156,11 @@ export function CashierDashboard({
     setMessage('')
     setSelectedOrderIds(prev => {
       if (prev.includes(order.id)) return prev.filter(id => id !== order.id)
-      const currentTable = billableOrders.find(o => o.id === prev[0])?.table_number
+      const firstId = prev[0]
+      const currentTable =
+        firstId !== undefined
+          ? (billableOrders.find(o => o.id === firstId)?.table_number ?? orderTableMapRef.current[firstId])
+          : undefined
       if (currentTable && currentTable !== order.table_number) {
         setMessage(`Combined invoices must belong to one table (currently Table ${currentTable}). Clear selection first to switch tables.`)
         return prev
@@ -490,7 +516,12 @@ export function CashierDashboard({
                           className={splitMode === mode ? 'active' : ''}
                           onClick={() => {
                             setSplitMode(mode)
-                            if (mode !== 'NONE') syncGuestArrays(splitCount)
+                            if (mode !== 'NONE') {
+                              syncGuestArrays(splitCount)
+                              setPaymentMethod('SPLIT')
+                            } else if (paymentMethod === 'SPLIT') {
+                              setPaymentMethod('CASH')
+                            }
                           }}
                         >
                           {mode === 'NONE' ? 'Full Bill' : mode === 'EQUAL' ? 'Equal Split' : mode === 'ITEM' ? 'Item Split' : 'Custom Split'}
@@ -560,7 +591,17 @@ export function CashierDashboard({
 
                   <div className="editor-grid">
                     <label className="editor-field">Payment method
-                      <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value as 'CASH' | 'CARD' | 'UPI' | 'SPLIT' | 'UNPAID')}>
+                      <select
+                        value={paymentMethod}
+                        onChange={e => {
+                          const next = e.target.value as 'CASH' | 'CARD' | 'UPI' | 'SPLIT' | 'UNPAID'
+                          setPaymentMethod(next)
+                          if (next === 'SPLIT' && splitMode === 'NONE') {
+                            setSplitMode('EQUAL')
+                            syncGuestArrays(splitCount)
+                          }
+                        }}
+                      >
                         <option value="CASH">Cash</option>
                         <option value="UPI">UPI</option>
                         <option value="CARD">Card</option>

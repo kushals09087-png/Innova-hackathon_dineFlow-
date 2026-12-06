@@ -8,6 +8,7 @@ from ..dependencies import Actor, require_roles
 from ..meal_periods import parse_meal_periods_json
 from ..models import (
     CustomerOrder,
+    DiningSession,
     DiningTable,
     MenuAvailabilityRequest,
     MenuCategory,
@@ -22,15 +23,18 @@ from ..schemas import (
     MenuAvailabilityRequestCreateIn,
     MenuAvailabilityRequestOut,
     MenuAvailabilityRequestReviewIn,
+    ServiceRequestHandoverIn,
     StatusUpdateIn,
 )
-from ..realtime import staff_hub
+from ..realtime import customer_hub, staff_hub
+from ..response_cache import bump_restaurant_menu_version
 
 router = APIRouter(prefix="/staff", tags=["staff and kitchen"])
 
 
-def serialise_order(order: CustomerOrder, table_number: str, items=None):
+def serialise_order(order: CustomerOrder, table_number: str, items=None, waiter_names: dict[int, str] | None = None):
     chosen = items if items is not None else order.items
+    names_map = waiter_names or {}
     return {
         "id": order.id,
         "table_number": table_number,
@@ -38,10 +42,35 @@ def serialise_order(order: CustomerOrder, table_number: str, items=None):
         "total_paise": order.total_paise,
         "customer_note": order.customer_note,
         "created_at": order.created_at,
-        "items": [{"id": item.id, "menu_item_id": item.menu_item_id, "variant_id": item.variant_id,
-                   "variant_label": item.variant_label_snapshot or "", "item_name": item.item_name_snapshot,
-                   "food_type": item.food_type, "quantity": item.quantity, "unit_price_paise": item.unit_price_paise,
-                   "line_total_paise": item.line_total_paise, "note": item.note, "status": item.status} for item in chosen],
+        "updated_at": order.updated_at,
+        "accepted_at": order.accepted_at,
+        "preparing_at": order.preparing_at,
+        "ready_at": order.ready_at,
+        "served_at": order.served_at,
+        "completed_at": order.completed_at,
+        "cancelled_at": order.cancelled_at,
+        "items": [
+            {
+                "id": item.id,
+                "menu_item_id": item.menu_item_id,
+                "variant_id": item.variant_id,
+                "variant_label": item.variant_label_snapshot or "",
+                "item_name": item.item_name_snapshot,
+                "food_type": item.food_type,
+                "quantity": item.quantity,
+                "unit_price_paise": item.unit_price_paise,
+                "line_total_paise": item.line_total_paise,
+                "note": item.note,
+                "status": item.status,
+                "delivered_by_waiter_id": item.delivered_by_waiter_id,
+                "delivered_by_waiter": names_map.get(item.delivered_by_waiter_id) if item.delivered_by_waiter_id else None,
+                "accepted_at": item.accepted_at,
+                "preparing_at": item.preparing_at,
+                "ready_at": item.ready_at,
+                "completed_at": item.completed_at,
+            }
+            for item in chosen
+        ],
     }
 
 
@@ -74,6 +103,8 @@ async def set_duty(payload: DutyUpdateIn, actor: Actor = Depends(require_roles("
         {"type": "WAITER_DUTY_UPDATED", "waiter_id": user.id, "is_on_duty": user.is_on_duty},
         roles={"MANAGER", "WAITER"},
     )
+    if not user.is_on_duty:
+        await staff_hub.close_staff(actor.restaurant_id, user.id)
     return {"is_on_duty": user.is_on_duty}
 
 
@@ -83,7 +114,11 @@ def list_service_requests(
     actor: Actor = Depends(require_roles("WAITER", "MANAGER", "CASHIER")),
     db: Session = Depends(get_db),
 ):
-    allowed_statuses = ["PENDING", "ACCEPTED", "COMPLETED"] if include_completed else ["PENDING", "ACCEPTED"]
+    allowed_statuses = (
+        ["PENDING", "ACCEPTED", "IN_PROGRESS", "COMPLETED"]
+        if include_completed
+        else ["PENDING", "ACCEPTED", "IN_PROGRESS"]
+    )
     query = db.query(
         ServiceRequest,
         DiningTable.table_number,
@@ -96,12 +131,7 @@ def list_service_requests(
     )
     if actor.role == "WAITER":
         waiter = db.get(StaffUser, actor.subject_id)
-        if waiter.is_on_duty and not include_completed:
-            query = query.filter(
-                (ServiceRequest.status == "PENDING")
-                | (ServiceRequest.assigned_waiter_id == actor.subject_id)
-            )
-        elif waiter.is_on_duty and include_completed:
+        if waiter.is_on_duty:
             query = query.filter(
                 (ServiceRequest.status == "PENDING")
                 | (ServiceRequest.assigned_waiter_id == actor.subject_id)
@@ -118,6 +148,9 @@ def list_service_requests(
             "status": req.status,
             "assigned_waiter": assigned_waiter_name,
             "created_at": req.created_at,
+            "accepted_at": req.accepted_at,
+            "in_progress_at": req.in_progress_at,
+            "completed_at": req.completed_at,
         }
         for req, table_number, assigned_waiter_name in rows
     ]
@@ -150,8 +183,95 @@ async def claim_service_request(request_id: int, actor: Actor = Depends(require_
         raise HTTPException(status_code=409, detail="This request has already been accepted or is no longer available")
     req = db.get(ServiceRequest, request_id)
     table = db.get(DiningTable, req.table_id)
-    await staff_hub.broadcast(actor.restaurant_id, {"type": "WAITER_REQUEST_CLAIMED", "request_id": req.id, "table_number": table.table_number, "waiter_name": waiter.name}, roles={"WAITER", "MANAGER"})
-    return {"id": req.id, "status": req.status, "table_number": table.table_number}
+    await staff_hub.broadcast(
+        actor.restaurant_id,
+        {
+            "type": "WAITER_REQUEST_CLAIMED",
+            "request_id": req.id,
+            "table_number": table.table_number,
+            "waiter_name": waiter.name,
+            "status": req.status,
+        },
+        roles={"WAITER", "MANAGER", "CASHIER"},
+    )
+    await customer_hub.broadcast(
+        req.session_id,
+        {
+            "type": "SERVICE_REQUEST_UPDATED",
+            "request_id": req.id,
+            "request_type": req.request_type,
+            "status": req.status,
+            "assigned_waiter": waiter.name,
+        },
+    )
+    return {"id": req.id, "status": req.status, "table_number": table.table_number, "assigned_waiter": waiter.name}
+
+
+@router.post("/service-requests/{request_id}/in-progress")
+async def start_service_request(
+    request_id: int,
+    actor: Actor = Depends(require_roles("WAITER", "MANAGER")),
+    db: Session = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    conditions = [
+        ServiceRequest.id == request_id,
+        ServiceRequest.restaurant_id == actor.restaurant_id,
+    ]
+    if actor.role == "WAITER":
+        waiter = db.get(StaffUser, actor.subject_id)
+        if not waiter or not waiter.is_on_duty:
+            raise HTTPException(status_code=409, detail="Go on duty before updating service requests")
+        conditions.extend([
+            ServiceRequest.status == "ACCEPTED",
+            ServiceRequest.assigned_waiter_id == actor.subject_id,
+        ])
+    else:
+        conditions.append(ServiceRequest.status.in_(["PENDING", "ACCEPTED"]))
+
+    req_before = db.query(ServiceRequest).filter_by(id=request_id, restaurant_id=actor.restaurant_id).first()
+    if not req_before:
+        raise HTTPException(status_code=404, detail="Service request not found")
+
+    values: dict = {"status": "IN_PROGRESS", "in_progress_at": now}
+    if req_before.accepted_at is None:
+        values["accepted_at"] = now
+
+    result = db.execute(update(ServiceRequest).where(*conditions).values(**values))
+    db.commit()
+    if result.rowcount != 1:
+        req = db.query(ServiceRequest).filter_by(id=request_id, restaurant_id=actor.restaurant_id).first()
+        if not req:
+            raise HTTPException(status_code=404, detail="Service request not found")
+        if actor.role == "WAITER" and req.assigned_waiter_id != actor.subject_id:
+            raise HTTPException(status_code=403, detail="Only the waiter who accepted this request can start it")
+        raise HTTPException(status_code=409, detail="Request must be accepted before moving to In Progress")
+
+    req = db.get(ServiceRequest, request_id)
+    table = db.get(DiningTable, req.table_id)
+    waiter_obj = db.get(StaffUser, req.assigned_waiter_id) if req.assigned_waiter_id else None
+    waiter_name = waiter_obj.name if waiter_obj else None
+    await staff_hub.broadcast(
+        actor.restaurant_id,
+        {
+            "type": "WAITER_REQUEST_IN_PROGRESS",
+            "request_id": req.id,
+            "table_number": table.table_number if table else "—",
+            "status": "IN_PROGRESS",
+        },
+        roles={"WAITER", "MANAGER", "CASHIER"},
+    )
+    await customer_hub.broadcast(
+        req.session_id,
+        {
+            "type": "SERVICE_REQUEST_UPDATED",
+            "request_id": req.id,
+            "request_type": req.request_type,
+            "status": "IN_PROGRESS",
+            "assigned_waiter": waiter_name,
+        },
+    )
+    return {"id": req.id, "status": "IN_PROGRESS"}
 
 
 @router.post("/service-requests/{request_id}/complete")
@@ -163,12 +283,12 @@ async def complete_service_request(request_id: int, actor: Actor = Depends(requi
     ]
     if actor.role == "WAITER":
         conditions.extend([
-            ServiceRequest.status == "ACCEPTED",
+            ServiceRequest.status.in_(["ACCEPTED", "IN_PROGRESS"]),
             ServiceRequest.assigned_waiter_id == actor.subject_id,
         ])
     else:
-        # Managers can resolve accepted requests or fallback pending requests when no waiter is on duty.
-        conditions.append(ServiceRequest.status.in_(["PENDING", "ACCEPTED"]))
+        # Managers can resolve accepted, in-progress, or fallback pending requests when no waiter is on duty.
+        conditions.append(ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]))
 
     result = db.execute(update(ServiceRequest).where(*conditions).values(
         status="COMPLETED", completed_at=now
@@ -181,26 +301,237 @@ async def complete_service_request(request_id: int, actor: Actor = Depends(requi
         if actor.role == "WAITER" and req.assigned_waiter_id != actor.subject_id:
             raise HTTPException(status_code=403, detail="Only the waiter who accepted this request can complete it")
         raise HTTPException(status_code=409, detail="Only open requests can be completed")
+    req = db.get(ServiceRequest, request_id)
+    waiter_obj = db.get(StaffUser, req.assigned_waiter_id) if req and req.assigned_waiter_id else None
     await staff_hub.broadcast(
         actor.restaurant_id,
         {"type": "WAITER_REQUEST_COMPLETED", "request_id": request_id},
-        roles={"WAITER", "MANAGER"},
+        roles={"WAITER", "MANAGER", "CASHIER"},
     )
+    if req:
+        await customer_hub.broadcast(
+            req.session_id,
+            {
+                "type": "SERVICE_REQUEST_UPDATED",
+                "request_id": req.id,
+                "request_type": req.request_type,
+                "status": "COMPLETED",
+                "assigned_waiter": waiter_obj.name if waiter_obj else None,
+            },
+        )
     return {"id": request_id, "status": "COMPLETED"}
 
 
+@router.get("/waiters/on-duty")
+def list_on_duty_waiters(
+    actor: Actor = Depends(require_roles("WAITER", "MANAGER")),
+    db: Session = Depends(get_db),
+):
+    waiters = (
+        db.query(StaffUser)
+        .filter(
+            StaffUser.restaurant_id == actor.restaurant_id,
+            StaffUser.role == "WAITER",
+            StaffUser.is_active.is_(True),
+        )
+        .order_by(StaffUser.is_on_duty.desc(), StaffUser.name.asc())
+        .all()
+    )
+    return [
+        {
+            "id": w.id,
+            "name": w.name,
+            "email": w.email,
+            "is_on_duty": bool(w.is_on_duty),
+            "is_self": w.id == actor.subject_id,
+        }
+        for w in waiters
+    ]
+
+
+@router.post("/service-requests/{request_id}/handover")
+async def handover_service_request(
+    request_id: int,
+    payload: ServiceRequestHandoverIn,
+    actor: Actor = Depends(require_roles("WAITER", "MANAGER")),
+    db: Session = Depends(get_db),
+):
+    req = db.query(ServiceRequest).filter_by(
+        id=request_id, restaurant_id=actor.restaurant_id
+    ).first()
+    if not req:
+        raise HTTPException(status_code=404, detail="Service request not found")
+    if req.status not in {"PENDING", "ACCEPTED", "IN_PROGRESS"}:
+        raise HTTPException(status_code=409, detail="Only open requests can be handed over")
+    if actor.role == "WAITER" and req.assigned_waiter_id != actor.subject_id:
+        raise HTTPException(status_code=403, detail="You can only hand over requests assigned to you")
+
+    target_waiter = db.query(StaffUser).filter_by(
+        id=payload.target_waiter_id,
+        restaurant_id=actor.restaurant_id,
+        role="WAITER",
+        is_active=True,
+    ).first()
+    if not target_waiter:
+        raise HTTPException(status_code=404, detail="Target waiter not found")
+    if not target_waiter.is_on_duty:
+        raise HTTPException(status_code=409, detail="Target waiter must be on duty to receive handover")
+    if target_waiter.id == req.assigned_waiter_id:
+        raise HTTPException(status_code=409, detail="Request is already assigned to this waiter")
+
+    now = datetime.now(timezone.utc)
+    req.assigned_waiter_id = target_waiter.id
+    if req.status == "PENDING":
+        req.status = "ACCEPTED"
+    if req.accepted_at is None:
+        req.accepted_at = now
+    clean_note = payload.note.strip()
+    if clean_note:
+        prefix = f"{req.note.strip()} | " if req.note.strip() else ""
+        req.note = f"{prefix}Handover: {clean_note}"[:500]
+    db.commit()
+
+    table = db.get(DiningTable, req.table_id)
+    table_num = table.table_number if table else "—"
+    await staff_hub.broadcast(
+        actor.restaurant_id,
+        {
+            "type": "WAITER_REQUEST_HANDED_OVER",
+            "request_id": req.id,
+            "table_number": table_num,
+            "assigned_waiter_id": target_waiter.id,
+            "assigned_waiter": target_waiter.name,
+            "status": req.status,
+        },
+        roles={"WAITER", "MANAGER", "CASHIER"},
+    )
+    await customer_hub.broadcast(
+        req.session_id,
+        {
+            "type": "SERVICE_REQUEST_UPDATED",
+            "request_id": req.id,
+            "request_type": req.request_type,
+            "status": req.status,
+            "assigned_waiter": target_waiter.name,
+        },
+    )
+    return {
+        "id": req.id,
+        "status": req.status,
+        "table_number": table_num,
+        "assigned_waiter": target_waiter.name,
+    }
+
+
+@router.get("/tables")
+def list_staff_tables(
+    actor: Actor = Depends(require_roles("WAITER", "MANAGER", "CASHIER")),
+    db: Session = Depends(get_db),
+):
+    tables = (
+        db.query(DiningTable)
+        .filter_by(restaurant_id=actor.restaurant_id, is_active=True)
+        .order_by(DiningTable.id.asc())
+        .all()
+    )
+    open_sessions = {
+        s.table_id: s
+        for s in db.query(DiningSession)
+        .filter_by(restaurant_id=actor.restaurant_id, status="OPEN")
+        .all()
+    }
+    output = []
+    for table in tables:
+        sess = open_sessions.get(table.id)
+        unsettled = 0
+        open_reqs = 0
+        if sess:
+            unsettled = db.query(CustomerOrder).filter(
+                CustomerOrder.session_id == sess.id,
+                CustomerOrder.status.notin_(["SERVED", "COMPLETED", "CANCELLED"]),
+            ).count()
+            open_reqs = db.query(ServiceRequest).filter(
+                ServiceRequest.session_id == sess.id,
+                ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]),
+            ).count()
+        output.append({
+            "id": table.id,
+            "table_number": table.table_number,
+            "capacity": table.capacity,
+            "seating_capacity": table.capacity,
+            "has_open_session": sess is not None,
+            "open_session_id": sess.id if sess else None,
+            "unsettled_orders": unsettled,
+            "open_requests": open_reqs,
+        })
+    return output
+
+
+@router.post("/tables/{table_id}/close-session")
+async def staff_close_table_session(
+    table_id: int,
+    actor: Actor = Depends(require_roles("WAITER", "MANAGER")),
+    db: Session = Depends(get_db),
+):
+    table = db.query(DiningTable).filter_by(id=table_id, restaurant_id=actor.restaurant_id).first()
+    if not table:
+        raise HTTPException(status_code=404, detail="Table not found")
+    session = (
+        db.query(DiningSession)
+        .filter_by(restaurant_id=actor.restaurant_id, table_id=table_id, status="OPEN")
+        .order_by(DiningSession.created_at.desc())
+        .first()
+    )
+    if not session:
+        return {"message": "No open session for this table"}
+    unsettled_orders = db.query(CustomerOrder).filter(
+        CustomerOrder.session_id == session.id,
+        CustomerOrder.status.notin_(["SERVED", "COMPLETED", "CANCELLED"]),
+    ).count()
+    open_requests = db.query(ServiceRequest).filter(
+        ServiceRequest.session_id == session.id,
+        ServiceRequest.status.in_(["PENDING", "ACCEPTED", "IN_PROGRESS"]),
+    ).count()
+    if unsettled_orders or open_requests:
+        raise HTTPException(
+            status_code=409,
+            detail="This table still has open orders or service requests. Resolve them before closing the session",
+        )
+    session.status = "CLOSED"
+    session.closed_at = datetime.now(timezone.utc)
+    db.commit()
+    await staff_hub.broadcast(
+        actor.restaurant_id,
+        {"type": "SESSION_CLOSED", "session_id": session.id, "table_number": table.table_number},
+        roles={"WAITER", "MANAGER", "CASHIER"},
+    )
+    await customer_hub.close_session(session.id)
+    return {"session_id": session.id, "status": session.status, "message": f"Table {table.table_number} session closed"}
+
+
 @router.get("/orders")
-def list_orders(section: str | None = None, actor: Actor = Depends(require_roles("WAITER", "KITCHEN", "MANAGER", "CASHIER")), db: Session = Depends(get_db)):
+def list_orders(
+    section: str | None = None,
+    include_completed: bool = False,
+    actor: Actor = Depends(require_roles("WAITER", "KITCHEN", "MANAGER", "CASHIER")),
+    db: Session = Depends(get_db),
+):
     if actor.role == "KITCHEN" and section is None:
         raise HTTPException(status_code=422, detail="Kitchen screen must request a VEG or NON_VEG section")
     if section and section not in ("VEG", "NON_VEG"):
         raise HTTPException(status_code=422, detail="Section must be VEG or NON_VEG")
+    if actor.role == "KITCHEN":
+        visible_statuses = ["NEW", "PLACED", "ACCEPTED", "PREPARING", "READY"]
+    elif include_completed:
+        visible_statuses = ["NEW", "PLACED", "ACCEPTED", "PREPARING", "READY", "SERVED", "COMPLETED"]
+    else:
+        visible_statuses = ["NEW", "PLACED", "ACCEPTED", "PREPARING", "READY", "SERVED"]
     orders = (
         db.query(CustomerOrder)
         .options(selectinload(CustomerOrder.items))
         .filter(
             CustomerOrder.restaurant_id == actor.restaurant_id,
-            CustomerOrder.status.in_(["NEW", "PLACED", "ACCEPTED", "PREPARING", "READY"]),
+            CustomerOrder.status.in_(visible_statuses),
         )
         .order_by(CustomerOrder.created_at.desc())
         .limit(100)
@@ -214,18 +545,33 @@ def list_orders(section: str | None = None, actor: Actor = Depends(require_roles
         .filter(DiningTable.id.in_(table_ids), DiningTable.restaurant_id == actor.restaurant_id)
         .all()
     )
+    waiter_ids = {
+        line.delivered_by_waiter_id
+        for order in orders
+        for line in order.items
+        if line.delivered_by_waiter_id is not None
+    }
+    waiter_names = (
+        dict(
+            db.query(StaffUser.id, StaffUser.name)
+            .filter(StaffUser.id.in_(waiter_ids))
+            .all()
+        )
+        if waiter_ids
+        else {}
+    )
     output = []
     for order in orders:
         items = order.items
         if actor.role == "KITCHEN":
             items = [item for item in items if item.food_type == section]
         if items and order.table_id in table_numbers:
-            output.append(serialise_order(order, table_numbers[order.table_id], items))
+            output.append(serialise_order(order, table_numbers[order.table_id], items, waiter_names))
     return output
 
 
 @router.patch("/order-items/{item_id}/status")
-async def update_order_item(item_id: int, payload: StatusUpdateIn, actor: Actor = Depends(require_roles("KITCHEN", "MANAGER")), db: Session = Depends(get_db)):
+async def update_order_item(item_id: int, payload: StatusUpdateIn, actor: Actor = Depends(require_roles("KITCHEN", "MANAGER", "WAITER")), db: Session = Depends(get_db)):
     item = db.query(OrderItem).join(CustomerOrder).filter(
         OrderItem.id == item_id,
         CustomerOrder.restaurant_id == actor.restaurant_id,
@@ -236,7 +582,7 @@ async def update_order_item(item_id: int, payload: StatusUpdateIn, actor: Actor 
     if order.status in {"SERVED", "COMPLETED", "CANCELLED"}:
         raise HTTPException(status_code=409, detail=f"Cannot modify items on a {order.status.lower()} order")
     if payload.status not in ("ACCEPTED", "PREPARING", "READY", "COMPLETED", "CANCELLED"):
-        raise HTTPException(status_code=422, detail="Kitchen can set ACCEPTED, PREPARING, READY, COMPLETED or CANCELLED")
+        raise HTTPException(status_code=422, detail="Staff can set ACCEPTED, PREPARING, READY, COMPLETED or CANCELLED")
     allowed_transitions = {
         "NEW": {"ACCEPTED", "PREPARING"},
         "PLACED": {"ACCEPTED", "PREPARING"},
@@ -246,7 +592,12 @@ async def update_order_item(item_id: int, payload: StatusUpdateIn, actor: Actor 
         "COMPLETED": set(),
         "CANCELLED": set(),
     }
-    if actor.role == "KITCHEN":
+    if actor.role == "WAITER":
+        if payload.status != "COMPLETED":
+            raise HTTPException(status_code=403, detail="Waiters can only mark ready items as delivered/completed")
+        if item.status != "READY":
+            raise HTTPException(status_code=409, detail="Only ready dishes can be marked delivered by a waiter")
+    elif actor.role == "KITCHEN":
         if payload.status not in allowed_transitions.get(item.status, set()):
             raise HTTPException(status_code=409, detail=f"Cannot move an item from {item.status} to {payload.status}")
     elif payload.status == "CANCELLED" and item.status in {"READY", "COMPLETED", "CANCELLED"}:
@@ -254,38 +605,102 @@ async def update_order_item(item_id: int, payload: StatusUpdateIn, actor: Actor 
     elif payload.status not in allowed_transitions.get(item.status, set()) and payload.status != "CANCELLED":
         raise HTTPException(status_code=409, detail=f"Cannot move an item from {item.status} to {payload.status}")
 
+    now = datetime.now(timezone.utc)
     item.status = payload.status
+    if payload.status == "ACCEPTED":
+        if item.accepted_at is None:
+            item.accepted_at = now
+    elif payload.status == "PREPARING":
+        if item.accepted_at is None:
+            item.accepted_at = now
+        if item.preparing_at is None:
+            item.preparing_at = now
+    elif payload.status == "READY":
+        if item.accepted_at is None:
+            item.accepted_at = now
+        if item.preparing_at is None:
+            item.preparing_at = now
+        if item.ready_at is None:
+            item.ready_at = now
+    elif payload.status == "COMPLETED":
+        if item.accepted_at is None:
+            item.accepted_at = now
+        if item.preparing_at is None:
+            item.preparing_at = now
+        if item.ready_at is None:
+            item.ready_at = now
+        if item.completed_at is None:
+            item.completed_at = now
+        if actor.role == "WAITER":
+            item.delivered_by_waiter_id = actor.subject_id
+    elif payload.status == "CANCELLED":
+        if item.cancelled_at is None:
+            item.cancelled_at = now
+
     db.flush()
     item_states = [line.status for line in order.items]
     if all(state == "CANCELLED" for state in item_states):
         order.status = "CANCELLED"
+        if order.cancelled_at is None:
+            order.cancelled_at = now
     elif all(state in {"COMPLETED", "CANCELLED"} for state in item_states):
         order.status = "COMPLETED"
+        if order.ready_at is None:
+            order.ready_at = now
+        if order.served_at is None:
+            order.served_at = now
+        if order.completed_at is None:
+            order.completed_at = now
     elif all(state in {"READY", "COMPLETED", "CANCELLED"} for state in item_states):
         order.status = "READY"
+        if order.accepted_at is None:
+            order.accepted_at = now
+        if order.preparing_at is None:
+            order.preparing_at = now
+        if order.ready_at is None:
+            order.ready_at = now
     elif any(state in {"PREPARING", "READY", "COMPLETED"} for state in item_states):
         order.status = "PREPARING"
+        if order.accepted_at is None:
+            order.accepted_at = now
+        if order.preparing_at is None:
+            order.preparing_at = now
     elif any(state == "ACCEPTED" for state in item_states):
         order.status = "ACCEPTED"
+        if order.accepted_at is None:
+            order.accepted_at = now
     else:
         order.status = "PLACED"
     order.total_paise = sum(line.line_total_paise for line in order.items if line.status != "CANCELLED")
-    order.updated_at = datetime.now(timezone.utc)
+    order.updated_at = now
+    deliverer = db.get(StaffUser, item.delivered_by_waiter_id) if item.delivered_by_waiter_id else None
     db.commit()
     table = db.get(DiningTable, order.table_id)
+    table_num = table.table_number if table else "Unknown"
+    payload_event = {
+        "type": "ORDER_ITEM_UPDATED",
+        "order_id": order.id,
+        "item_id": item.id,
+        "item_status": item.status,
+        "order_status": order.status,
+        "table_number": table_num,
+        "delivered_by_waiter_id": item.delivered_by_waiter_id,
+        "delivered_by_waiter": deliverer.name if deliverer else None,
+    }
     await staff_hub.broadcast(
         actor.restaurant_id,
-        {
-            "type": "ORDER_ITEM_UPDATED",
-            "order_id": order.id,
-            "item_id": item.id,
-            "item_status": item.status,
-            "order_status": order.status,
-            "table_number": table.table_number,
-        },
+        payload_event,
         roles={"KITCHEN", "WAITER", "MANAGER", "CASHIER"},
     )
-    return {"item_id": item.id, "item_status": item.status, "order_status": order.status, "order_total_paise": order.total_paise}
+    await customer_hub.broadcast(order.session_id, payload_event)
+    return {
+        "item_id": item.id,
+        "item_status": item.status,
+        "order_status": order.status,
+        "order_total_paise": order.total_paise,
+        "delivered_by_waiter_id": item.delivered_by_waiter_id,
+        "delivered_by_waiter": deliverer.name if deliverer else None,
+    }
 
 
 @router.patch("/orders/{order_id}/status")
@@ -295,20 +710,43 @@ async def update_order_status(order_id: int, payload: StatusUpdateIn, actor: Act
         raise HTTPException(status_code=404, detail="Order not found")
     if payload.status not in ("SERVED", "COMPLETED"):
         raise HTTPException(status_code=422, detail="Waiter can mark an order as SERVED or COMPLETED only")
-    if order.status in {"SERVED", "COMPLETED", "CANCELLED"}:
+    if order.status in {"COMPLETED", "CANCELLED"}:
         raise HTTPException(status_code=409, detail=f"Order is already {order.status.lower()}")
+    if order.status == "SERVED" and payload.status == "SERVED":
+        raise HTTPException(status_code=409, detail="Order is already served")
     if not order.items or any(item.status not in {"READY", "COMPLETED", "CANCELLED"} for item in order.items):
         raise HTTPException(status_code=409, detail="All order items must be ready or cancelled before serving")
     if not any(item.status in {"READY", "COMPLETED"} for item in order.items):
         raise HTTPException(status_code=409, detail="An order with no ready items cannot be served")
+    now = datetime.now(timezone.utc)
     order.status = payload.status
-    order.updated_at = datetime.now(timezone.utc)
+    if payload.status == "SERVED":
+        if order.served_at is None:
+            order.served_at = now
+    elif payload.status == "COMPLETED":
+        if order.served_at is None:
+            order.served_at = now
+        if order.completed_at is None:
+            order.completed_at = now
+        for line in order.items:
+            if line.status == "READY":
+                line.status = "COMPLETED"
+                if line.completed_at is None:
+                    line.completed_at = now
+                if actor.role == "WAITER" and line.delivered_by_waiter_id is None:
+                    line.delivered_by_waiter_id = actor.subject_id
+    order.updated_at = now
     db.commit()
     table = db.get(DiningTable, order.table_id)
+    table_num = table.table_number if table else "Unknown"
     await staff_hub.broadcast(
         actor.restaurant_id,
-        {"type": "ORDER_SERVED", "order_id": order.id, "table_number": table.table_number if table else "Unknown"},
-        roles={"WAITER", "MANAGER"},
+        {"type": "ORDER_SERVED" if order.status == "SERVED" else "ORDER_COMPLETED", "order_id": order.id, "order_status": order.status, "table_number": table_num},
+        roles={"WAITER", "MANAGER", "CASHIER"},
+    )
+    await customer_hub.broadcast(
+        order.session_id,
+        {"type": "ORDER_STATUS_UPDATED", "order_id": order.id, "order_status": order.status, "table_number": table_num},
     )
     return {"id": order.id, "status": order.status}
 
@@ -464,6 +902,7 @@ async def create_menu_availability_request(
         + (f" | Note: {payload.note}" if payload.note else ""),
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(req)
 
     await staff_hub.broadcast(
@@ -556,6 +995,7 @@ async def review_menu_availability_request(
         details=audit_detail,
     )
     db.commit()
+    bump_restaurant_menu_version(actor.restaurant_id)
     db.refresh(req)
     db.refresh(item)
 

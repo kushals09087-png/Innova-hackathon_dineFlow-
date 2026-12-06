@@ -148,6 +148,15 @@ class MenuItemOut(BaseModel):
     is_chef_signature: bool = False
     ingredients: list[str]
     allergens: list[str]
+    preparation_method: str = ""
+    speciality: str = ""
+    accompaniments: list[str] = Field(default_factory=list)
+    serving_information: str = ""
+    nutrition_information: str = ""
+    portion_options: list[str] = Field(default_factory=list)
+    description_version: int = 1
+    info_audit_status: str = "COMPLETE"
+    audit_notes: str = ""
     image_url: str | None
     average_rating: float
     review_count: int
@@ -197,7 +206,16 @@ class OrderCreateIn(StrictModel):
 
 class ServiceRequestIn(StrictModel):
     session_id: int = Field(gt=0)
-    request_type: Literal["CALL_WAITER", "WATER", "CUTLERY", "BILL", "OTHER"] = "CALL_WAITER"
+    request_type: Literal[
+        "CALL_WAITER",
+        "WATER",
+        "EXTRA_PLATES",
+        "CUTLERY",
+        "BILL",
+        "ASK_ABOUT_ORDER",
+        "ASK_ABOUT_FOOD",
+        "OTHER",
+    ] = "CALL_WAITER"
     note: str = Field(default="", max_length=500)
 
 
@@ -218,6 +236,13 @@ class MenuItemCreateIn(StrictModel):
     slug: str | None = Field(default=None, max_length=160)
     ingredients: list[str] = Field(default_factory=list, max_length=40)
     allergens: list[str] = Field(default_factory=list, max_length=40)
+    preparation_method: str = Field(default="", max_length=1000)
+    speciality: str = Field(default="", max_length=1000)
+    accompaniments: list[str] = Field(default_factory=list, max_length=25)
+    serving_information: str = Field(default="", max_length=1000)
+    nutrition_information: str = Field(default="", max_length=1000)
+    info_audit_status: str = Field(default="COMPLETE", max_length=40)
+    audit_notes: str = Field(default="", max_length=1000)
     image_url: str | None = Field(default=None, max_length=500)
     availability_status: MenuAvailabilityStatus | None = None
     is_available: bool | None = None
@@ -247,6 +272,13 @@ class MenuItemUpdateIn(StrictModel):
     is_chef_signature: bool | None = None
     ingredients: list[str] | None = Field(default=None, max_length=40)
     allergens: list[str] | None = Field(default=None, max_length=40)
+    preparation_method: str | None = Field(default=None, max_length=1000)
+    speciality: str | None = Field(default=None, max_length=1000)
+    accompaniments: list[str] | None = Field(default=None, max_length=25)
+    serving_information: str | None = Field(default=None, max_length=1000)
+    nutrition_information: str | None = Field(default=None, max_length=1000)
+    info_audit_status: str | None = Field(default=None, max_length=40)
+    audit_notes: str | None = Field(default=None, max_length=1000)
     image_url: str | None = Field(default=None, max_length=500)
     clear_image_url: bool = False
     availability_status: MenuAvailabilityStatus | None = None
@@ -318,6 +350,11 @@ class OrderItemOut(BaseModel):
     line_total_paise: int
     note: str
     status: str
+    accepted_at: datetime | None = None
+    preparing_at: datetime | None = None
+    ready_at: datetime | None = None
+    completed_at: datetime | None = None
+    delivered_by_waiter_id: int | None = None
 
 
 class OrderOut(BaseModel):
@@ -327,6 +364,13 @@ class OrderOut(BaseModel):
     total_paise: int
     customer_note: str
     created_at: datetime
+    updated_at: datetime | None = None
+    accepted_at: datetime | None = None
+    preparing_at: datetime | None = None
+    ready_at: datetime | None = None
+    served_at: datetime | None = None
+    completed_at: datetime | None = None
+    cancelled_at: datetime | None = None
     items: list[OrderItemOut]
 
 
@@ -426,3 +470,31 @@ class TaxConfigUpdateIn(StrictModel):
     sgst_rate_bps: int = Field(ge=0, le=2800)
     tax_inclusive: bool = False
     tax_label: str = Field(min_length=3, max_length=80)
+
+
+class CustomerVoicePreferencesOut(BaseModel):
+    system_language: str
+    voice_language: str
+    voice_profile: str = "INDIAN_FEMALE"
+    ui_language: str
+    voice_search_language: str
+    narration_language: str
+    narration_voice: str = "INDIAN_FEMALE"
+    voice_auto_switched: bool = False
+    switch_notice: str | None = None
+    updated_at: datetime | None = None
+
+
+class CustomerVoicePreferencesUpdateIn(StrictModel):
+    system_language: str | None = Field(default=None, min_length=2, max_length=16)
+    voice_language: str | None = Field(default=None, min_length=2, max_length=16)
+    voice_profile: str | None = Field(default=None, max_length=80)
+    ui_language: str | None = Field(default=None, min_length=2, max_length=16)
+    voice_search_language: str | None = Field(default=None, min_length=2, max_length=16)
+    narration_language: str | None = Field(default=None, min_length=2, max_length=16)
+    narration_voice: str | None = Field(default=None, max_length=80)
+
+
+class ServiceRequestHandoverIn(StrictModel):
+    target_waiter_id: int = Field(gt=0)
+    note: str = Field(default="", max_length=240)

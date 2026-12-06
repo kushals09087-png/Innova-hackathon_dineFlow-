@@ -57,6 +57,15 @@ export type MenuItem = {
   is_chef_signature?: boolean
   ingredients: string[]
   allergens: string[]
+  preparation_method?: string
+  speciality?: string
+  accompaniments?: string[]
+  serving_information?: string
+  nutrition_information?: string
+  portion_options?: string[]
+  description_version?: number
+  info_audit_status?: string
+  audit_notes?: string
   image_url?: string | null
   average_rating: number
   review_count: number
@@ -108,6 +117,9 @@ export type ServiceRequest = {
   status: string
   assigned_waiter?: string | null
   created_at: string
+  accepted_at?: string | null
+  in_progress_at?: string | null
+  completed_at?: string | null
 }
 
 export type OrderItem = {
@@ -122,6 +134,30 @@ export type OrderItem = {
   line_total_paise: number
   note: string
   status: string
+  delivered_by_waiter_id?: number | null
+  delivered_by_waiter?: string | null
+  accepted_at?: string | null
+  preparing_at?: string | null
+  ready_at?: string | null
+  completed_at?: string | null
+}
+
+export type OnDutyWaiter = {
+  id: number
+  name: string
+  email: string
+  is_on_duty: boolean
+  is_self: boolean
+}
+
+export type StaffTableSession = {
+  id: number
+  table_number: string
+  seating_capacity: number
+  has_open_session: boolean
+  open_session_id: number | null
+  unsettled_orders: number
+  open_requests: number
 }
 
 export type StaffOrder = {
@@ -131,12 +167,17 @@ export type StaffOrder = {
   total_paise: number
   customer_note: string
   created_at: string
+  updated_at?: string | null
+  accepted_at?: string | null
+  preparing_at?: string | null
+  ready_at?: string | null
+  served_at?: string | null
+  completed_at?: string | null
+  cancelled_at?: string | null
   items: OrderItem[]
 }
 
-export type CustomerOrder = StaffOrder & {
-  updated_at?: string
-}
+export type CustomerOrder = StaffOrder
 
 export type DishReview = {
   id: number
@@ -414,4 +455,255 @@ export type TaxConfig = {
   is_demo: boolean
   cgst_rate_percent?: string
   sgst_rate_percent?: string
+}
+
+export type PulseReport = {
+  range: 'today' | '7d' | '30d' | 'custom'
+  period_filter: string
+  start_date: string
+  end_date: string
+  timezone: string
+  has_sufficient_data: boolean
+  empty_message: string | null
+  sales_overview: {
+    total_orders: number
+    completed_orders_count: number
+    cancelled_orders_count: number
+    gross_order_value_paise: number
+    paid_invoice_revenue_paise: number
+    pending_invoice_revenue_paise: number
+    average_order_value_paise: number | null
+    daily_trend: {
+      date: string
+      label: string
+      orders_count: number
+      completed_orders: number
+      gross_order_value_paise: number
+      paid_revenue_paise: number
+    }[]
+    veg_vs_non_veg: {
+      veg_items: number
+      non_veg_items: number
+      veg_revenue_paise: number
+      non_veg_revenue_paise: number
+    }
+  }
+  food_performance: {
+    top_ordered_dishes: {
+      menu_item_id: number
+      name: string
+      food_type: string
+      category_name: string
+      quantity_sold: number
+      revenue_paise: number
+      average_rating: number | null
+      review_count: number
+    }[]
+    highest_rated_dishes: {
+      menu_item_id: number
+      name: string
+      food_type: string
+      category_name: string
+      average_rating: number
+      review_count: number
+    }[]
+    low_rated_feedback_dishes: {
+      menu_item_id: number
+      name: string
+      food_type: string
+      category_name: string
+      average_rating: number
+      review_count: number
+    }[]
+    frequently_unavailable_dishes: {
+      menu_item_id: number
+      name: string
+      food_type: string
+      current_status: string
+      unavailable_events: number
+    }[]
+    category_breakdown: {
+      category_name: string
+      quantity_sold: number
+      revenue_paise: number
+    }[]
+  }
+  operations: {
+    avg_kitchen_prep_seconds: number | null
+    prep_sample_size: number
+    avg_waiter_response_seconds: number | null
+    waiter_response_sample_size: number
+    service_requests_total: number
+    service_requests_pending: number
+    service_requests_completed: number
+    service_requests_by_type: {
+      request_type: string
+      label: string
+      count: number
+    }[]
+    order_status_breakdown: Record<string, number>
+  }
+  customer_experience: {
+    verified_reviews_count: number
+    average_rating: number | null
+    review_participation_percent: number | null
+    rating_distribution: {
+      stars: number
+      count: number
+    }[]
+    recent_verified_reviews: {
+      id: number
+      dish_name: string
+      food_type: string
+      reviewer_name: string
+      rating: number
+      spice_feedback: number | null
+      comment: string
+      created_at: string
+    }[]
+  }
+  time_based_insights: {
+    periods: {
+      period_key: string
+      label: string
+      start_time: string
+      end_time: string
+      orders_count: number
+      completed_orders_count: number
+      gross_revenue_paise: number
+      service_requests_count: number
+      share_percent: number
+    }[]
+    busiest_period: {
+      period_key: string
+      label: string
+      orders_count: number
+      gross_revenue_paise: number
+    } | null
+    hourly_distribution: {
+      hour: number
+      label: string
+      orders_count: number
+      gross_revenue_paise: number
+    }[]
+  }
+}
+
+export type StandardVoiceProfileId = 'INDIAN_MALE' | 'INDIAN_FEMALE' | 'US_MALE' | 'US_FEMALE'
+
+export type VoiceProfile = {
+  id: StandardVoiceProfileId | string
+  label: string
+  accent_group?: 'INDIAN' | 'US' | string
+  gender: string
+  available?: boolean
+  disabled_reason?: string | null
+  provider?: string
+  locale?: string
+  quality_note?: string
+}
+
+export type LanguageCapability = {
+  code: string
+  ui_code: string
+  bcp47: string
+  name_en: string
+  native_name: string
+  is_english?: boolean
+  is_constitutional_indian: boolean
+  supported_scripts: string[]
+  interface_status: 'FULL' | 'PARTIAL' | string
+  stt: {
+    cloud_provider_active: boolean
+    provider: string
+    browser_fallback_possible: boolean
+    supports_mixed_english: boolean
+  }
+  tts: {
+    cloud_provider_active: boolean
+    provider: string
+    browser_fallback_possible: boolean
+    voices: VoiceProfile[]
+  }
+  pronunciation_verification_status: string
+  support_tier: string
+  known_limitations: string[]
+  notes: string
+}
+
+export type VoiceCapabilitiesResponse = {
+  stt_provider_configured: string
+  tts_provider_configured: string
+  cloud_speech_active: boolean
+  standard_voice_profiles?: VoiceProfile[]
+  total_languages: number
+  constitutional_indian_languages_count: number
+  auto_detect_supported: boolean
+  languages: LanguageCapability[]
+}
+
+export type CustomerVoicePreferences = {
+  system_language?: string
+  voice_language?: string
+  voice_profile?: StandardVoiceProfileId | string
+  ui_language: string
+  voice_search_language: string
+  narration_language: string
+  narration_voice: StandardVoiceProfileId | string
+  voice_auto_switched?: boolean
+  switch_notice?: string | null
+  updated_at?: string | null
+}
+
+export type MultilingualSearchMatch = {
+  item: MenuItem
+  category_name: string
+  relevance_score: number
+  match_reason: string
+}
+
+export type MultilingualSearchResponse = {
+  query: string
+  lang: string
+  normalized_tokens: string[]
+  total_matches: number
+  matches: MultilingualSearchMatch[]
+}
+
+export type DishNarrationResponse = {
+  restaurant_id?: number
+  menu_item_id: number
+  variant_id?: number | null
+  variant_label?: string
+  description_version?: number
+  dish_name: string
+  language_code: string
+  language_name: string
+  bcp47: string
+  voice_profile: StandardVoiceProfileId | string
+  voice_auto_switched?: boolean
+  voice_switch_notice?: string | null
+  transcript: string
+  content_hash: string
+  tts_mode: 'cloud_audio' | 'browser_matching_voice' | 'transcript_only'
+  tts_provider: string
+  audio_url: string | null
+  voices: VoiceProfile[]
+  pronunciation_verification_status: string
+  uses_fallback_framing: boolean
+  quality_notice: string | null
+}
+
+export type VoicePreviewResponse = {
+  language_code: string
+  language_name: string
+  bcp47: string
+  voice_profile: StandardVoiceProfileId | string
+  voice_auto_switched: boolean
+  voice_switch_notice: string | null
+  transcript: string
+  tts_mode: 'cloud_audio' | 'transcript_only'
+  tts_provider: string
+  audio_url: string | null
+  quality_notice: string | null
 }

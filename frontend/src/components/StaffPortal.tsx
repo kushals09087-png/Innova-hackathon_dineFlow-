@@ -1,23 +1,26 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { ArrowLeft, ArrowRight, ChefHat, CreditCard, Eye, EyeOff, LogOut, ShieldCheck, Users } from 'lucide-react'
 import { api, clearAuth, getSavedUser, getToken, saveAuth } from '../api'
 import type { AuthUser, Restaurant, StaffMe } from '../types'
 import { BrandBanner, BrandMark } from './BrandMark'
-import { CashierDashboard } from './CashierDashboard'
-import { KitchenDashboard } from './KitchenDashboard'
-import { ManagerDashboard } from './ManagerDashboard'
-import { WaiterDashboard } from './WaiterDashboard'
+
+const CashierDashboard = lazy(() => import('./CashierDashboard').then(m => ({ default: m.CashierDashboard })))
+const KitchenDashboard = lazy(() => import('./KitchenDashboard').then(m => ({ default: m.KitchenDashboard })))
+const ManagerDashboard = lazy(() => import('./ManagerDashboard').then(m => ({ default: m.ManagerDashboard })))
+const WaiterDashboard = lazy(() => import('./WaiterDashboard').then(m => ({ default: m.WaiterDashboard })))
 
 export function StaffLogin() {
   const navigate = useNavigate()
+  const location = useLocation()
+  const sessionExpired = Boolean((location.state as { expired?: boolean } | null)?.expired)
   const [role, setRole] = useState<'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN'>('MANAGER')
   const [email, setEmail] = useState('manager@dineflow.local')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(sessionExpired ? 'Your staff session expired. Please sign in again.' : '')
   const [restaurantName, setRestaurantName] = useState('DineFlow Demo Café')
 
   useEffect(() => {
@@ -172,7 +175,7 @@ export function StaffWorkspace() {
       .catch((e: Error) => {
         setError(e.message)
         clearAuth()
-        navigate('/staff/login')
+        navigate('/staff/login', { state: { expired: true }, replace: true })
       })
   }, [area, navigate, token, user?.role])
 
@@ -199,10 +202,12 @@ export function StaffWorkspace() {
         <button type="button" className="logout-button" onClick={logout}><LogOut size={16} /> Sign out</button>
       </header>
       {error && <div className="inline-error">{error}</div>}
-      {area === 'waiter' && <WaiterDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
-      {area === 'kitchen' && <KitchenDashboard me={me} refresh={refresh} onSyncIdentity={syncIdentity} />}
-      {area === 'cashier' && <CashierDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
-      {area === 'manager' && <ManagerDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
+      <Suspense fallback={<div className="staff-empty"><span>Opening workspace…</span></div>}>
+        {area === 'waiter' && <WaiterDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
+        {area === 'kitchen' && <KitchenDashboard me={me} refresh={refresh} onSyncIdentity={syncIdentity} />}
+        {area === 'cashier' && <CashierDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
+        {area === 'manager' && <ManagerDashboard me={me} refresh={refresh} onRefresh={() => setRefresh(x => x + 1)} onSyncIdentity={syncIdentity} />}
+      </Suspense>
     </div>
   )
 }

@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
 from app.database import engine  # noqa: E402
 from app.rate_limit import rate_limiter  # noqa: E402
+from app.response_cache import clear_all_caches  # noqa: E402
 from app.routers import manager as manager_router  # noqa: E402
 from app.routers import public as public_router  # noqa: E402
 
@@ -32,6 +33,7 @@ def client(tmp_path):
     if db_path.exists():
         db_path.unlink()
     rate_limiter._events.clear()
+    clear_all_caches()
     upload_dir = tmp_path / "uploads" / "menu"
     upload_dir.mkdir(parents=True, exist_ok=True)
     orig_public_upload = public_router.UPLOAD_ROOT

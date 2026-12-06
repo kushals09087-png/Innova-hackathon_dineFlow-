@@ -21,7 +21,7 @@ from ..models import (
     StaffUser,
 )
 from ..money import compute_tax_breakdown, distribute_equal_paise, distribute_weighted_paise
-from ..realtime import staff_hub
+from ..realtime import customer_hub, staff_hub
 from ..schemas import (
     InvoiceCreateIn,
     InvoicePaymentUpdateIn,
@@ -141,28 +141,29 @@ def _build_validated_splits(
 
     if split_mode == "ITEM" and billable_item_totals:
         all_assigned_ids = [oid for entry in splits_in for oid in entry.order_item_ids]
-        if all_assigned_ids:
-            if len(all_assigned_ids) != len(set(all_assigned_ids)):
-                raise HTTPException(status_code=422, detail="Each order item can belong to only one payer share")
-            invalid_ids = [oid for oid in all_assigned_ids if oid not in billable_item_totals]
-            if invalid_ids:
-                raise HTTPException(status_code=422, detail="Split allocation references items not on this invoice")
-            if set(all_assigned_ids) != set(billable_item_totals.keys()):
-                raise HTTPException(status_code=422, detail="Assign all billable order items across the split shares")
-            weights = [sum(billable_item_totals[oid] for oid in entry.order_item_ids) for entry in splits_in]
-            expected_shares = distribute_weighted_paise(total_paise, weights)
-            submitted_sum = sum(entry.amount_paise for entry in splits_in)
-            if submitted_sum != total_paise:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Item split allocations ({submitted_sum} paise) must equal the invoice total ({total_paise} paise)",
-                )
-            # Accept exact server-computed shares when amounts match or when difference is at most rounding tolerance
-            if any(abs(entry.amount_paise - exp) > len(splits_in) for entry, exp in zip(splits_in, expected_shares)):
-                raise HTTPException(
-                    status_code=422,
-                    detail="Item split amounts do not match the selected item weights",
-                )
+        if not all_assigned_ids:
+            raise HTTPException(status_code=422, detail="Assign all billable order items across the split shares")
+        if len(all_assigned_ids) != len(set(all_assigned_ids)):
+            raise HTTPException(status_code=422, detail="Each order item can belong to only one payer share")
+        invalid_ids = [oid for oid in all_assigned_ids if oid not in billable_item_totals]
+        if invalid_ids:
+            raise HTTPException(status_code=422, detail="Split allocation references items not on this invoice")
+        if set(all_assigned_ids) != set(billable_item_totals.keys()):
+            raise HTTPException(status_code=422, detail="Assign all billable order items across the split shares")
+        weights = [sum(billable_item_totals[oid] for oid in entry.order_item_ids) for entry in splits_in]
+        expected_shares = distribute_weighted_paise(total_paise, weights)
+        submitted_sum = sum(entry.amount_paise for entry in splits_in)
+        if submitted_sum != total_paise:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Item split allocations ({submitted_sum} paise) must equal the invoice total ({total_paise} paise)",
+            )
+        # Accept server-computed shares when difference is within 1 paise rounding per share
+        if any(abs(entry.amount_paise - exp) > 1 for entry, exp in zip(splits_in, expected_shares)):
+            raise HTTPException(
+                status_code=422,
+                detail="Item split amounts do not match the selected item weights",
+            )
 
     allocated_sum = sum(entry.amount_paise for entry in splits_in)
     if allocated_sum != total_paise:
@@ -209,46 +210,55 @@ def get_billing_tax_config(
 @router.get("/orders")
 def list_billable_orders(
     q: str = Query(default="", max_length=64),
+    limit: int = Query(default=120, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_roles("CASHIER", "MANAGER")),
     db: Session = Depends(get_db),
 ):
-    orders = (
-        db.query(CustomerOrder)
+    term = q.strip().lstrip("#").casefold()
+    query = (
+        db.query(CustomerOrder, DiningTable.table_number)
+        .join(DiningTable, DiningTable.id == CustomerOrder.table_id)
         .options(selectinload(CustomerOrder.items))
         .filter(
             CustomerOrder.restaurant_id == actor.restaurant_id,
             CustomerOrder.status != "CANCELLED",
         )
-        .order_by(CustomerOrder.created_at.desc())
-        .limit(120)
+    )
+    if term:
+        if term.isdigit():
+            query = query.filter(
+                (CustomerOrder.id == int(term)) | DiningTable.table_number.ilike(f"%{term}%")
+            )
+        else:
+            query = query.filter(DiningTable.table_number.ilike(f"%{term}%"))
+
+    rows = (
+        query.order_by(CustomerOrder.created_at.desc())
+        .offset(offset)
+        .limit(limit)
         .all()
     )
-    if not orders:
+    if not rows:
         return []
 
-    table_ids = {order.table_id for order in orders}
-    tables = dict(
-        db.query(DiningTable.id, DiningTable.table_number)
-        .filter(DiningTable.id.in_(table_ids), DiningTable.restaurant_id == actor.restaurant_id)
-        .all()
-    )
-
+    order_ids = [order.id for order, _ in rows]
     billed_map: dict[int, tuple[int, str, str]] = {}
     invoice_links = (
         db.query(InvoiceItem.order_id, Invoice.id, Invoice.invoice_number, Invoice.payment_status)
         .join(Invoice, Invoice.id == InvoiceItem.invoice_id)
-        .filter(Invoice.restaurant_id == actor.restaurant_id, Invoice.payment_status != "VOID")
+        .filter(
+            Invoice.restaurant_id == actor.restaurant_id,
+            Invoice.payment_status != "VOID",
+            InvoiceItem.order_id.in_(order_ids),
+        )
         .all()
     )
     for order_id, inv_id, inv_num, pay_status in invoice_links:
         billed_map[order_id] = (inv_id, inv_num, pay_status)
 
-    term = q.strip().lstrip("#").casefold()
     results = []
-    for order in orders:
-        table_num = tables.get(order.table_id, "—")
-        if term and term not in table_num.casefold() and term != str(order.id):
-            continue
+    for order, table_num in rows:
         active_items = [line for line in order.items if line.status != "CANCELLED"]
         if not active_items:
             continue
@@ -440,8 +450,25 @@ async def create_invoice(
         action="INVOICE_CREATED",
         details=f"Total: ₹{invoice.total_paise / 100:.2f} | Status: {invoice.payment_status} | Orders: {unique_order_ids}",
     )
+    completed_session_ids: set[int] = set()
+    if invoice.payment_status == "PAID":
+        linked_orders = (
+            db.query(CustomerOrder)
+            .filter(CustomerOrder.id.in_(unique_order_ids), CustomerOrder.restaurant_id == actor.restaurant_id)
+            .all()
+        )
+        for linked in linked_orders:
+            if linked.status == "SERVED":
+                linked.status = "COMPLETED"
+                if linked.completed_at is None:
+                    linked.completed_at = now
+                linked.updated_at = now
+                completed_session_ids.add(linked.session_id)
     db.commit()
     db.refresh(invoice)
+
+    for sid in completed_session_ids:
+        await customer_hub.broadcast(sid, {"type": "ORDER_STATUS_UPDATED", "order_status": "COMPLETED"})
 
     await staff_hub.broadcast(
         actor.restaurant_id,
@@ -455,6 +482,8 @@ async def create_invoice(
 def list_invoices(
     q: str = Query(default="", max_length=64),
     payment_status: str | None = Query(default=None, pattern="^(PENDING|PARTIAL|PAID|VOID)$"),
+    limit: int = Query(default=150, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_roles("CASHIER", "MANAGER")),
     db: Session = Depends(get_db),
 ):
@@ -465,16 +494,15 @@ def list_invoices(
     )
     if payment_status:
         query = query.filter(Invoice.payment_status == payment_status)
-    rows = query.order_by(Invoice.created_at.desc()).limit(150).all()
-
-    term = q.strip().casefold()
+    term = q.strip()
     if term:
-        filtered = []
-        for inv in rows:
-            haystack = f"{inv.invoice_number} {inv.table_number} {inv.order_ids_json}".casefold()
-            if term in haystack:
-                filtered.append(inv)
-        rows = filtered
+        like_term = f"%{term}%"
+        query = query.filter(
+            Invoice.invoice_number.ilike(like_term)
+            | Invoice.table_number.ilike(like_term)
+            | Invoice.order_ids_json.ilike(like_term)
+        )
+    rows = query.order_by(Invoice.created_at.desc()).offset(offset).limit(limit).all()
     return [serialise_invoice(inv) for inv in rows]
 
 
@@ -566,8 +594,30 @@ async def update_invoice_payment(
         action="INVOICE_PAYMENT_UPDATED",
         details=f"Status: {invoice.payment_status} | Method: {invoice.payment_method}",
     )
+    completed_session_ids: set[int] = set()
+    if invoice.payment_status == "PAID":
+        try:
+            order_ids = json.loads(invoice.order_ids_json or "[]")
+        except Exception:
+            order_ids = []
+        if order_ids:
+            linked_orders = (
+                db.query(CustomerOrder)
+                .filter(CustomerOrder.id.in_(order_ids), CustomerOrder.restaurant_id == actor.restaurant_id)
+                .all()
+            )
+            for linked in linked_orders:
+                if linked.status == "SERVED":
+                    linked.status = "COMPLETED"
+                    if linked.completed_at is None:
+                        linked.completed_at = now
+                    linked.updated_at = now
+                    completed_session_ids.add(linked.session_id)
     db.commit()
     db.refresh(invoice)
+
+    for sid in completed_session_ids:
+        await customer_hub.broadcast(sid, {"type": "ORDER_STATUS_UPDATED", "order_status": "COMPLETED"})
 
     await staff_hub.broadcast(
         actor.restaurant_id,
@@ -592,8 +642,13 @@ def update_invoice_splits(
     )
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    if invoice.payment_status == "PAID":
-        raise HTTPException(status_code=409, detail="Paid invoice splits are finalized and cannot be modified")
+    if invoice.payment_status in {"PAID", "PARTIAL", "VOID"} or any(
+        s.payment_status == "PAID" for s in invoice.splits
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Invoice splits cannot be replaced after partial/full payment or voiding",
+        )
 
     now = datetime.now(timezone.utc)
     billable_item_totals = {item.order_item_id: int(item.line_total_paise) for item in invoice.items}

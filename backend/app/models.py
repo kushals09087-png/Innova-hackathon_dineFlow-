@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, TypeDecorator, UniqueConstraint, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, TypeDecorator, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
@@ -109,6 +109,11 @@ class Customer(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
     phone: Mapped[str | None] = mapped_column(String(32), unique=True, index=True)
+    preferred_ui_language: Mapped[str] = mapped_column(String(16), default="en-IN", nullable=False)
+    preferred_voice_search_language: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    preferred_narration_language: Mapped[str] = mapped_column(String(16), default="en-IN", nullable=False)
+    preferred_narration_voice: Mapped[str] = mapped_column(String(80), default="INDIAN_FEMALE", nullable=False)
+    preferences_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
@@ -162,6 +167,14 @@ class MenuItem(Base):
     is_chef_signature: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     ingredients: Mapped[str] = mapped_column(Text, default="[]")  # JSON-encoded array
     allergens: Mapped[str] = mapped_column(Text, default="[]")
+    preparation_method: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    speciality: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    accompaniments: Mapped[str] = mapped_column(Text, default="[]", nullable=False)  # JSON-encoded array
+    serving_information: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nutrition_information: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    description_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    info_audit_status: Mapped[str] = mapped_column(String(40), default="COMPLETE", nullable=False)
+    audit_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     image_url: Mapped[str | None] = mapped_column(String(500))
     average_rating: Mapped[int] = mapped_column(Integer, default=0)  # hundredths: 450 = 4.50
     review_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -246,6 +259,12 @@ class CustomerOrder(Base):
     request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+    accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    preparing_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    ready_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    served_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    cancelled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
 
 
@@ -273,14 +292,26 @@ class OrderItem(Base):
     line_total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
     note: Mapped[str] = mapped_column(String(500), default="")
     status: Mapped[str] = mapped_column(String(20), default="PLACED", index=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    preparing_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    ready_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    cancelled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    delivered_by_waiter_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True)
     order: Mapped[CustomerOrder] = relationship(back_populates="items")
 
 
 class ServiceRequest(Base):
     __tablename__ = "service_requests"
     __table_args__ = (
-        CheckConstraint("status IN ('PENDING', 'ACCEPTED', 'COMPLETED', 'CANCELLED')", name="ck_service_request_status"),
-        CheckConstraint("request_type IN ('CALL_WAITER', 'WATER', 'CUTLERY', 'BILL', 'OTHER')", name="ck_service_request_type"),
+        CheckConstraint(
+            "status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED')",
+            name="ck_service_request_status",
+        ),
+        CheckConstraint(
+            "request_type IN ('CALL_WAITER', 'WATER', 'EXTRA_PLATES', 'CUTLERY', 'BILL', 'ASK_ABOUT_ORDER', 'ASK_ABOUT_FOOD', 'OTHER')",
+            name="ck_service_request_type",
+        ),
     )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id", ondelete="CASCADE"), index=True)
@@ -293,7 +324,9 @@ class ServiceRequest(Base):
     assigned_waiter_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id", ondelete="SET NULL"), index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    in_progress_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    cancelled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class RestaurantTaxConfig(Base):
@@ -349,8 +382,8 @@ Index(
     ServiceRequest.customer_id,
     ServiceRequest.request_type,
     unique=True,
-    postgresql_where=text("status IN ('PENDING', 'ACCEPTED')"),
-    sqlite_where=text("status IN ('PENDING', 'ACCEPTED')"),
+    postgresql_where=text("status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS')"),
+    sqlite_where=text("status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS')"),
 )
 
 Index("ix_staff_waiter_duty", StaffUser.restaurant_id, StaffUser.role, StaffUser.is_on_duty, StaffUser.is_active)
@@ -486,3 +519,31 @@ Index(
     postgresql_where=text("slug != ''"),
     sqlite_where=text("slug != ''"),
 )
+
+
+class GuestPreference(Base):
+    """Per-guest-session preferences isolated by opaque per-tab guest token."""
+
+    __tablename__ = "guest_preferences"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    guest_token: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    restaurant_slug: Mapped[str] = mapped_column(String(100), default="", nullable=False)
+    preferred_ui_language: Mapped[str] = mapped_column(String(16), default="en-IN", nullable=False)
+    preferred_voice_search_language: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    preferred_narration_language: Mapped[str] = mapped_column(String(16), default="en-IN", nullable=False)
+    preferred_narration_voice: Mapped[str] = mapped_column(String(80), default="INDIAN_FEMALE", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+# High-frequency query path & integrity indexes synced with PostgreSQL schema and migrations.
+Index("ix_otp_identifier_channel_created", OtpChallenge.identifier, OtpChallenge.channel, OtpChallenge.created_at)
+Index("ix_menu_cat_rest_active_order", MenuCategory.restaurant_id, MenuCategory.is_active, MenuCategory.display_order)
+Index("uq_menu_cat_rest_lower_name", MenuCategory.restaurant_id, func.lower(MenuCategory.name), unique=True)
+Index("ix_orders_session_created", CustomerOrder.session_id, CustomerOrder.created_at)
+Index("ix_orders_cust_rest_created", CustomerOrder.customer_id, CustomerOrder.restaurant_id, CustomerOrder.created_at)
+Index("ix_service_req_session_cust_created", ServiceRequest.session_id, ServiceRequest.customer_id, ServiceRequest.created_at)
+Index("ix_service_req_rest_created", ServiceRequest.restaurant_id, ServiceRequest.created_at)
+Index("ix_food_reviews_rest_item_vis_created", FoodReview.restaurant_id, FoodReview.menu_item_id, FoodReview.is_visible, FoodReview.created_at)
+Index("ix_invoices_rest_status_created", Invoice.restaurant_id, Invoice.payment_status, Invoice.created_at)
+Index("ix_invoices_session_created", Invoice.session_id, Invoice.created_at)

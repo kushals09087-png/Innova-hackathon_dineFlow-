@@ -5,6 +5,55 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api
 const AUTH_TOKEN_KEY = 'dineflow_token'
 const AUTH_USER_KEY = 'dineflow_user'
 const CUSTOMER_STATE_PREFIX = 'dineflow_customer_state:'
+const GUEST_TOKEN_KEY = 'dineflow_guest_token:v1'
+const GUEST_PREFS_CACHE_KEY = 'dineflow_guest_prefs_cache:v1'
+
+export function getOrCreateGuestToken(): string {
+  if (typeof window === 'undefined') return 'ssr-guest-token'
+  try {
+    const existing = window.sessionStorage.getItem(GUEST_TOKEN_KEY)
+    if (existing && /^[A-Za-z0-9_-]{12,64}$/.test(existing)) {
+      return existing
+    }
+    const generated = (
+      window.crypto?.randomUUID?.().replace(/-/g, '')
+      || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`
+    )
+    window.sessionStorage.setItem(GUEST_TOKEN_KEY, generated)
+    return generated
+  } catch {
+    return `fallback_${Date.now().toString(36)}`
+  }
+}
+
+export function rotateGuestToken(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.removeItem(GUEST_TOKEN_KEY)
+    window.sessionStorage.removeItem(GUEST_PREFS_CACHE_KEY)
+  } catch {
+    /* ignore storage cleanup errors */
+  }
+}
+
+export function saveGuestPrefsCache(prefs: unknown): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(GUEST_PREFS_CACHE_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+export function loadGuestPrefsCache<T>(): T | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.sessionStorage.getItem(GUEST_PREFS_CACHE_KEY)
+    return raw ? (JSON.parse(raw) as T) : null
+  } catch {
+    return null
+  }
+}
 
 export type CartLineSnapshot = {
   key: string
@@ -109,7 +158,13 @@ function formatApiError(payload: { detail?: unknown; message?: unknown }, status
   return `Request failed (${status})`
 }
 
+const inflightGetRequests = new Map<string, Promise<unknown>>()
+
 export async function api<T>(path: string, options: RequestInit = {}, authenticated = false): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Please check your internet connection and retry.')
+  }
+
   const headers = new Headers(options.headers || {})
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
@@ -120,18 +175,71 @@ export async function api<T>(path: string, options: RequestInit = {}, authentica
     headers.set('Authorization', `Bearer ${token}`)
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: 'omit',
-    cache: 'no-store',
-  })
-  const payload = await response.json().catch(() => ({})) as { detail?: unknown; message?: unknown }
-  if (!response.ok) {
-    if (response.status === 401 && authenticated) clearAuth()
-    throw new Error(formatApiError(payload, response.status))
+  const method = (options.method || 'GET').toUpperCase()
+  const canCoalesce = method === 'GET' && !options.signal
+  const guestHdr = headers.get('X-Guest-Token') || ''
+  const authKey = authenticated ? getToken().slice(-12) : 'anon'
+  const coalesceKey = `${method}:${authKey}:${guestHdr}:${path}`
+
+  if (canCoalesce) {
+    const existing = inflightGetRequests.get(coalesceKey)
+    if (existing) {
+      return existing as Promise<T>
+    }
   }
-  return payload as T
+
+  const runFetch = async (): Promise<T> => {
+    const timeoutController = new AbortController()
+    const callerSignal = options.signal
+    const onCallerAbort = () => timeoutController.abort()
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        timeoutController.abort()
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+      }
+    }
+    const timeoutId = typeof window !== 'undefined'
+      ? window.setTimeout(() => timeoutController.abort(), 15_000)
+      : null
+
+    try {
+      const response = await fetch(`${API_BASE}${path}`, {
+        ...options,
+        signal: timeoutController.signal,
+        headers,
+        credentials: 'omit',
+        cache: 'no-store',
+      })
+      const payload = await response.json().catch(() => ({})) as { detail?: unknown; message?: unknown }
+      if (!response.ok) {
+        if (response.status === 401 && authenticated) clearAuth()
+        throw new Error(formatApiError(payload, response.status))
+      }
+      return payload as T
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        if (callerSignal?.aborted) {
+          throw err
+        }
+        throw new Error('Request timed out. Please check your connection and try again.')
+      }
+      throw err
+    } finally {
+      if (timeoutId !== null && typeof window !== 'undefined') window.clearTimeout(timeoutId)
+      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort)
+    }
+  }
+
+  if (!canCoalesce) {
+    return runFetch()
+  }
+
+  const pending = runFetch().finally(() => {
+    inflightGetRequests.delete(coalesceKey)
+  })
+  inflightGetRequests.set(coalesceKey, pending)
+  return pending
 }
 
 export async function uploadFormData<T>(path: string, formData: FormData): Promise<T> {
@@ -162,6 +270,20 @@ export async function getStaffWebSocketUrl(restaurantId: number): Promise<string
     base = resolved.toString().replace(/\/$/, '')
   }
   return `${base}/ws/staff/${restaurantId}?ticket=${encodeURIComponent(result.ticket)}`
+}
+
+/** Fetch a short-lived single-use WebSocket ticket for customer LiveTrack & QuickAssist. */
+export async function getCustomerWebSocketUrl(sessionId: number): Promise<string> {
+  const result = await api<{ ticket: string }>(`/customer/ws-ticket?session_id=${sessionId}`, { method: 'POST' }, true)
+  const configuredBase = import.meta.env.VITE_WS_BASE_URL as string | undefined
+  let base = configuredBase
+  if (!base) {
+    const resolved = new URL(API_BASE, window.location.origin)
+    resolved.protocol = resolved.protocol === 'https:' ? 'wss:' : 'ws:'
+    resolved.pathname = resolved.pathname.replace(/\/api\/?$/, '')
+    base = resolved.toString().replace(/\/$/, '')
+  }
+  return `${base}/ws/customer/${sessionId}?ticket=${encodeURIComponent(result.ticket)}`
 }
 
 export const money = (paise: number | null | undefined) => {
